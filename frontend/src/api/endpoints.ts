@@ -1,0 +1,253 @@
+/**
+ * 类型化 API 端点函数 —— 逐一对应 SPEC 第5节全部端点。
+ * 后端未实现的端点先定义好，调用失败由 client.ts 统一错误处理兜底。
+ */
+import { http, type QueryParams } from "@/api/client"
+import type {
+  CaseDetail,
+  CaseRun,
+  CompareReport,
+  DatasetInfo,
+  DownloadJob,
+  EvalTask,
+  HealthInfo,
+  ImportResult,
+  ModelConfig,
+  ModelTestResult,
+  ModelUpsertPayload,
+  Page,
+  Question,
+  QuestionListParams,
+  QuestionStats,
+  QuestionUpsertPayload,
+  ResourcesInfo,
+  ReviewPayload,
+  Score,
+  ScoreRunPayload,
+  ScoreRunResult,
+  SettingsMap,
+  SettingsUpdatePayload,
+  StepLog,
+  TaskCasesParams,
+  TaskCreatePayload,
+  TaskListParams,
+  TaskLogsParams,
+  TaskReport,
+  DashboardSummary,
+} from "@/api/types"
+
+/* ============================== 健康检查 ============================== */
+
+/** GET /api/health */
+export const getHealth = (): Promise<HealthInfo> => http.get<HealthInfo>("/health")
+
+/* ============================== 题库 questions ============================== */
+
+/** GET /api/questions 分页题目列表 */
+export const listQuestions = (params: QuestionListParams): Promise<Page<Question>> =>
+  http.get<Page<Question>>("/questions", params as QueryParams)
+
+/** GET /api/questions/{id} 题目详情 */
+export const getQuestion = (id: number): Promise<Question> =>
+  http.get<Question>(`/questions/${id}`)
+
+/** POST /api/questions 自定义录入 */
+export const createQuestion = (payload: QuestionUpsertPayload): Promise<Question> =>
+  http.post<Question>("/questions", payload)
+
+/** PUT /api/questions/{id} 更新题目 */
+export const updateQuestion = (id: number, payload: QuestionUpsertPayload): Promise<Question> =>
+  http.put<Question>(`/questions/${id}`, payload)
+
+/** DELETE /api/questions/{id} 删除题目 */
+export const deleteQuestion = (id: number): Promise<void> =>
+  http.del<void>(`/questions/${id}`)
+
+/**
+ * POST /api/questions/batch-import 批量导入（multipart）
+ * 支持 .jsonl/.csv，返回 {imported, skipped}
+ */
+export const batchImportQuestions = (
+  file: File,
+  dataset: string,
+  category: string
+): Promise<ImportResult> => {
+  const form = new FormData()
+  form.append("file", file)
+  form.append("dataset", dataset)
+  form.append("category", category)
+  return http.post<ImportResult>("/questions/batch-import", form)
+}
+
+/** GET /api/questions/export 导出题目文件（questions_export.jsonl） */
+export const exportQuestions = (params: { dataset?: string; category?: string }): Promise<Blob> =>
+  http.download("/questions/export", params)
+
+/** GET /api/questions/stats 题库统计 */
+export const getQuestionStats = (): Promise<QuestionStats> =>
+  http.get<QuestionStats>("/questions/stats")
+
+/* ============================== 数据集中心 datasets ============================== */
+
+/** GET /api/datasets 内置数据集目录 */
+export const listDatasets = (): Promise<DatasetInfo[]> => http.get<DatasetInfo[]>("/datasets")
+
+/** POST /api/datasets/{key}/download 创建下载任务（后台线程执行） */
+export const downloadDataset = (key: string): Promise<DownloadJob> =>
+  http.post<DownloadJob>(`/datasets/${key}/download`)
+
+/** GET /api/datasets/jobs 最近下载任务列表 */
+export const listDownloadJobs = (limit = 20): Promise<DownloadJob[]> =>
+  http.get<DownloadJob[]>("/datasets/jobs", { limit })
+
+/** GET /api/datasets/jobs/{id} 单任务进度 */
+export const getDownloadJob = (id: number): Promise<DownloadJob> =>
+  http.get<DownloadJob>(`/datasets/jobs/${id}`)
+
+/** DELETE /api/datasets/{key}/questions 删除该数据集全部题目 */
+export const deleteDatasetQuestions = (key: string): Promise<void> =>
+  http.del<void>(`/datasets/${key}/questions`)
+
+/* ============================== 模型 models ============================== */
+
+/** GET /api/models 模型列表（api_key 脱敏） */
+export const listModels = (): Promise<ModelConfig[]> => http.get<ModelConfig[]>("/models")
+
+/** POST /api/models 新增模型配置 */
+export const createModel = (payload: ModelUpsertPayload): Promise<ModelConfig> =>
+  http.post<ModelConfig>("/models", payload)
+
+/** PUT /api/models/{id} 更新模型配置 */
+export const updateModel = (id: number, payload: ModelUpsertPayload): Promise<ModelConfig> =>
+  http.put<ModelConfig>(`/models/${id}`, payload)
+
+/** DELETE /api/models/{id} 删除模型配置 */
+export const deleteModel = (id: number): Promise<void> => http.del<void>(`/models/${id}`)
+
+/** POST /api/models/{id}/test 连通性测试（真实调用 chat/completions） */
+export const testModel = (id: number): Promise<ModelTestResult> =>
+  http.post<ModelTestResult>(`/models/${id}/test`)
+
+/** POST /api/models/test 未保存配置直接测试（body 同 POST /models） */
+export const testModelUnsaved = (payload: ModelUpsertPayload): Promise<ModelTestResult> =>
+  http.post<ModelTestResult>("/models/test", payload)
+
+/* ============================== 评测任务 tasks ============================== */
+
+/** POST /api/tasks 创建任务并生成 case_runs（每模型×每题一条） */
+export const createTask = (payload: TaskCreatePayload): Promise<EvalTask> =>
+  http.post<EvalTask>("/tasks", payload)
+
+/** GET /api/tasks 任务分页列表（含进度） */
+export const listTasks = (params: TaskListParams): Promise<Page<EvalTask>> =>
+  http.get<Page<EvalTask>>("/tasks", params as QueryParams)
+
+/** GET /api/tasks/{id} 任务详情（含进度统计、模型列表） */
+export const getTask = (id: number): Promise<EvalTask> => http.get<EvalTask>(`/tasks/${id}`)
+
+/** POST /api/tasks/{id}/start 启动调度（幂等：running 时返回 ok） */
+export const startTask = (id: number): Promise<void> =>
+  http.post<void>(`/tasks/${id}/start`)
+
+/** POST /api/tasks/{id}/pause 暂停（运行中用例跑完不再派新） */
+export const pauseTask = (id: number): Promise<void> =>
+  http.post<void>(`/tasks/${id}/pause`)
+
+/** POST /api/tasks/{id}/resume 恢复 */
+export const resumeTask = (id: number): Promise<void> =>
+  http.post<void>(`/tasks/${id}/resume`)
+
+/** POST /api/tasks/{id}/cancel 取消 */
+export const cancelTask = (id: number): Promise<void> =>
+  http.post<void>(`/tasks/${id}/cancel`)
+
+/** POST /api/tasks/{id}/retry-failed 将 failed/timeout 用例重置为 pending 并继续 */
+export const retryFailedCases = (id: number): Promise<void> =>
+  http.post<void>(`/tasks/${id}/retry-failed`)
+
+/** DELETE /api/tasks/{id} 删除任务（级联删 case_runs/step_logs/scores） */
+export const deleteTask = (id: number): Promise<void> => http.del<void>(`/tasks/${id}`)
+
+/** GET /api/tasks/{id}/cases 用例分页列表 */
+export const listTaskCases = (id: number, params: TaskCasesParams): Promise<Page<CaseRun>> =>
+  http.get<Page<CaseRun>>(`/tasks/${id}/cases`, params as QueryParams)
+
+/** GET /api/tasks/{id}/logs 增量步骤日志（前端轮询实现实时滚动） */
+export const getTaskLogs = (id: number, params: TaskLogsParams): Promise<StepLog[]> =>
+  http.get<StepLog[]>(`/tasks/${id}/logs`, params as QueryParams)
+
+/**
+ * GET /api/tasks/{id}/events SSE 进度订阅（可选增强，轮询为主）。
+ * 返回取消函数（关闭 EventSource）。EventSource 自动重连，
+ * 由调用方在 onError 中决定是否停止订阅。
+ */
+export function subscribeTaskEvents(
+  taskId: number,
+  onProgress: (progress: { done: number; total: number; status: string }) => void,
+  onError?: (err: Event) => void
+): () => void {
+  const source = new EventSource(`/api/tasks/${taskId}/events`)
+  source.onmessage = (event) => {
+    try {
+      onProgress(JSON.parse(event.data) as { done: number; total: number; status: string })
+    } catch {
+      // 忽略无法解析的帧，等待下一帧
+    }
+  }
+  source.onerror = (event) => onError?.(event)
+  return () => source.close()
+}
+
+/* ============================== 用例 cases ============================== */
+
+/** GET /api/cases/{id} 用例详情（含 question 摘要、transcript、scores） */
+export const getCase = (id: number): Promise<CaseDetail> => http.get<CaseDetail>(`/cases/${id}`)
+
+/** GET /api/cases/{id}/steps 步骤日志按 step_index 升序（回放数据源） */
+export const getCaseSteps = (id: number): Promise<StepLog[]> =>
+  http.get<StepLog[]>(`/cases/${id}/steps`)
+
+/* ============================== 打分 scores ============================== */
+
+/** POST /api/tasks/{id}/score 对已完成用例执行客观判分+裁判评分 */
+export const runScoring = (taskId: number, payload: ScoreRunPayload): Promise<ScoreRunResult> =>
+  http.post<ScoreRunResult>(`/tasks/${taskId}/score`, payload)
+
+/** GET /api/tasks/{id}/scores 用例打分明细（分页） */
+export const listTaskScores = (taskId: number, page = 1): Promise<Page<Score>> =>
+  http.get<Page<Score>>(`/tasks/${taskId}/scores`, { page })
+
+/** POST /api/scores/{case_run_id}/review 人工复核（覆盖裁判分重算 final_score） */
+export const reviewScore = (caseRunId: number, payload: ReviewPayload): Promise<Score> =>
+  http.post<Score>(`/scores/${caseRunId}/review`, payload)
+
+/** GET /api/tasks/{id}/report 任务聚合报告（每模型指标 + 排名） */
+export const getTaskReport = (taskId: number): Promise<TaskReport> =>
+  http.get<TaskReport>(`/tasks/${taskId}/report`)
+
+/** GET /api/tasks/{id}/report/export?format=md|html 报告文件下载 */
+export const exportTaskReport = (taskId: number, format: "md" | "html"): Promise<Blob> =>
+  http.download(`/tasks/${taskId}/report/export`, { format })
+
+/** GET /api/reports/compare?task_ids=1,2 跨任务/跨模型对比数据 */
+export const getCompareReport = (taskIds: number[]): Promise<CompareReport> =>
+  http.get<CompareReport>("/reports/compare", { task_ids: taskIds.join(",") })
+
+/* ============================== 仪表盘 dashboard ============================== */
+
+/** GET /api/dashboard/summary 仪表盘汇总 */
+export const getDashboardSummary = (): Promise<DashboardSummary> =>
+  http.get<DashboardSummary>("/dashboard/summary")
+
+/** GET /api/dashboard/resources 系统资源（CPU/内存/GPU + 采样历史） */
+export const getDashboardResources = (): Promise<ResourcesInfo> =>
+  http.get<ResourcesInfo>("/dashboard/resources")
+
+/* ============================== 设置 settings ============================== */
+
+/** GET /api/settings 全部键值 */
+export const getSettings = (): Promise<SettingsMap> => http.get<SettingsMap>("/settings")
+
+/** PUT /api/settings 批量更新 {key: value, ...} */
+export const updateSettings = (payload: SettingsUpdatePayload): Promise<SettingsMap> =>
+  http.put<SettingsMap>("/settings", payload)
