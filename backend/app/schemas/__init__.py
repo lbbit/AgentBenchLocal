@@ -15,6 +15,12 @@ from .model_config import (
     model_config_to_dict,
     mask_api_key,
 )
+from .task import (
+    TaskCreate,
+    task_to_dict,
+    case_to_dict,
+    step_to_dict,
+)
 
 __all__ = [
     "QuestionCreate",
@@ -31,4 +37,8 @@ __all__ = [
     "ModelTestOut",
     "model_config_to_dict",
     "mask_api_key",
+    "TaskCreate",
+    "task_to_dict",
+    "case_to_dict",
+    "step_to_dict",
 ]

@@ -9,6 +9,8 @@ import tempfile
 _TEST_DIR = tempfile.mkdtemp(prefix="agentbench_test_")
 os.environ["DB_URL"] = "sqlite:///" + os.path.join(_TEST_DIR, "test.db").replace("\\", "/")
 os.environ["AB_DATA_DIR"] = _TEST_DIR
+# 测试进程禁用 main.py lifespan 中的调度器启动（调度线程由各测试自行管理）
+os.environ["AB_SCHEDULER_DISABLED"] = "1"
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

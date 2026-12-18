@@ -4,6 +4,7 @@
 追加一行 (prefix, router) 即可完成注册。
 """
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -13,7 +14,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from . import config
-from .api import datasets, models, questions
+from .api import cases, dashboard, datasets, models, questions, settings, tasks
 from .database import SessionLocal, engine, init_db
 from .utils.response import fail, ok
 
@@ -29,22 +30,43 @@ ROUTE_TABLE = [
     ("/api/questions", questions.router),
     ("/api/datasets", datasets.router),
     ("/api/models", models.router),
-    # ("/api/tasks", tasks.router),        # 阶段3：任务调度
-    # ("/api/cases", cases.router),        # 阶段3：用例详情
+    ("/api/tasks", tasks.router),          # 阶段3：任务调度
+    ("/api/cases", cases.router),          # 阶段3：用例详情
+    ("/api/dashboard", dashboard.router),  # 阶段3：仪表盘
+    ("/api/settings", settings.router),    # 阶段3：系统设置
     # ("/api/scores", scores.router),      # 阶段4：打分
     # ("/api/reports", reports.router),    # 阶段4：报告
-    # ("/api/dashboard", dashboard.router),  # 阶段4：仪表盘
-    # ("/api/settings", settings.router),  # 阶段4：设置
 ]
 
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    """应用启动时建表（幂等）并恢复遗留的下载任务。"""
+    """应用启动：建表（幂等）→ 恢复遗留下载任务 → 孤儿用例恢复 → 启动调度器。
+
+    测试进程通过环境变量 AB_SCHEDULER_DISABLED=1 跳过调度器启动
+    （调度线程由各测试自行创建与销毁）。
+    """
     init_db()
     _recover_orphan_downloads()
     logger.info("数据库初始化完成: %s", config.DB_URL)
+
+    scheduler_started = False
+    if os.environ.get("AB_SCHEDULER_DISABLED") == "1":
+        logger.info("调度器已通过 AB_SCHEDULER_DISABLED 禁用（测试模式）")
+    else:
+        from .services.scheduler import scheduler
+
+        recovered = scheduler.recover_orphans()
+        if recovered:
+            logger.warning("启动时恢复 %d 个孤儿用例为 pending（断点续跑）", recovered)
+        scheduler.start()
+        scheduler_started = True
+        logger.info("调度器已启动")
     yield
+    if scheduler_started:
+        from .services.scheduler import scheduler
+
+        scheduler.shutdown()
 
 
 def _recover_orphan_downloads():

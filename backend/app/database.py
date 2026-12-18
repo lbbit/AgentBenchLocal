@@ -11,8 +11,10 @@ from . import config
 
 _engine_kwargs = {"pool_pre_ping": True}
 if config.DB_URL.startswith("sqlite"):
-    # 仅 SQLite 需要：允许跨线程使用连接（FastAPI 线程池 + 后台下载线程）
-    _engine_kwargs["connect_args"] = {"check_same_thread": False}
+    # 仅 SQLite 需要：允许跨线程使用连接（FastAPI 线程池 + 后台调度线程）；
+    # timeout=30 为写锁 busy 等待秒数，缓解调度器多线程并发写库时的
+    # "database is locked" 错误（连接级参数，不改动数据库文件本身）
+    _engine_kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
 
 engine = create_engine(config.DB_URL, **_engine_kwargs)
 
