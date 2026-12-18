@@ -31,8 +31,10 @@ import type {
   TaskCasesParams,
   TaskCreatePayload,
   TaskListParams,
+  TaskLogsPage,
   TaskLogsParams,
   TaskReport,
+  TaskScoreItem,
   DashboardSummary,
 } from "@/api/types"
 
@@ -177,6 +179,14 @@ export const getTaskLogs = (id: number, params: TaskLogsParams): Promise<StepLog
   http.get<StepLog[]>(`/tasks/${id}/logs`, params as QueryParams)
 
 /**
+ * GET /api/tasks/{id}/logs 增量步骤日志（实测分页结构）。
+ * 后端返回 {items, last_id} 而非裸数组：last_id 作为下一轮 after_id 游标，
+ * 实时日志控制台使用本函数；上方 getTaskLogs 保留兼容既有调用方。
+ */
+export const getTaskLogsPage = (id: number, params: TaskLogsParams): Promise<TaskLogsPage> =>
+  http.get<TaskLogsPage>(`/tasks/${id}/logs`, params as QueryParams)
+
+/**
  * GET /api/tasks/{id}/events SSE 进度订阅（可选增强，轮询为主）。
  * 返回取消函数（关闭 EventSource）。EventSource 自动重连，
  * 由调用方在 onError 中决定是否停止订阅。
@@ -214,8 +224,9 @@ export const runScoring = (taskId: number, payload: ScoreRunPayload): Promise<Sc
   http.post<ScoreRunResult>(`/tasks/${taskId}/score`, payload)
 
 /** GET /api/tasks/{id}/scores 用例打分明细（分页） */
-export const listTaskScores = (taskId: number, page = 1): Promise<Page<Score>> =>
-  http.get<Page<Score>>(`/tasks/${taskId}/scores`, { page })
+/** GET /api/tasks/{id}/scores 用例打分明细（分页；仅已完成用例，未打分的也返回） */
+export const listTaskScores = (taskId: number, page = 1): Promise<Page<TaskScoreItem>> =>
+  http.get<Page<TaskScoreItem>>(`/tasks/${taskId}/scores`, { page })
 
 /** POST /api/scores/{case_run_id}/review 人工复核（覆盖裁判分重算 final_score） */
 export const reviewScore = (caseRunId: number, payload: ReviewPayload): Promise<Score> =>

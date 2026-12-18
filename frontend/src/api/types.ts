@@ -229,6 +229,13 @@ export interface EvalTask {
   created_at?: string | null
   started_at?: string | null
   finished_at?: string | null
+  /**
+   * 仅 GET /api/tasks/{id} 详情返回：参与模型摘要列表
+   * （按创建时 model_ids 顺序排序），列表接口不携带。
+   */
+  models?: TaskModelRef[]
+  /** 仅详情返回：用例按状态分组计数，如 {success:3, failed:1} */
+  status_counts?: Record<string, number>
 }
 
 /** POST /api/tasks 请求体 */
@@ -263,6 +270,25 @@ export interface TaskLogsParams {
   limit?: number
 }
 
+/**
+ * GET /api/tasks/{id}/logs 返回（后端 tasks.list_task_logs 实测结构）：
+ * 增量日志 + 游标 last_id（下次请求作为 after_id 传入）。
+ * 注意：与早期假设的裸数组不同，后端实际返回包裹对象。
+ */
+export interface TaskLogsPage {
+  items: StepLog[]
+  /** 本批最大日志 id；无新日志时等于传入的 after_id */
+  last_id: number
+}
+
+/** 任务详情内嵌的模型摘要（GET /api/tasks/{id} 的 models 字段元素） */
+export interface TaskModelRef {
+  id: number
+  name: string
+  model_id: string
+  enabled: boolean
+}
+
 /* ============================== 用例 cases ============================== */
 
 /** 用例执行状态（SPEC case_runs.status） */
@@ -291,6 +317,8 @@ export interface CaseRun {
   created_at?: string | null
   started_at?: string | null
   finished_at?: string | null
+  /** 仅 GET /api/tasks/{id}/cases 列表返回：题目标题（后端批量联表附带） */
+  question_title?: string | null
 }
 
 /**
@@ -301,6 +329,20 @@ export interface CaseRun {
 export interface CaseDetail extends CaseRun {
   question?: Question | null
   scores?: Score | null
+  /** GET /api/cases/{id} 附带：模型显示名 */
+  model_name?: string | null
+  /** GET /api/cases/{id} 附带：所属任务名 */
+  task_name?: string | null
+  /**
+   * GET /api/cases/{id} 附带：打分摘要（后端 cases.get_case 实测结构，
+   * 与打分明细接口的 Score 行不同：仅 objective/judge/human/final_score 四字段）。
+   */
+  score?: {
+    objective?: ObjectiveScore | null
+    judge?: JudgeScore | null
+    human?: HumanScore | null
+    final_score?: number | null
+  } | null
 }
 
 /* ============================== 步骤日志 step_logs ============================== */
@@ -379,10 +421,14 @@ export interface ScoreRunPayload {
   use_judge: boolean
 }
 
-/** POST /api/tasks/{id}/score 返回 */
+/** POST /api/tasks/{id}/score 返回（后端实测：含裁判失败数与时间预算超时标记） */
 export interface ScoreRunResult {
   scored: number
   skipped: number
+  /** 裁判调用失败（judge=null）的用例数，重跑评分会自动重试 */
+  judge_failed?: number
+  /** 评分时间预算（240s）耗尽为 true：已评分部分保留，可再次调用幂等续跑 */
+  timed_out?: boolean
 }
 
 /** POST /api/scores/{case_run_id}/review 请求体 */
@@ -390,6 +436,33 @@ export interface ReviewPayload {
   /** 0-100 */
   score: number
   comment?: string
+}
+
+/**
+ * GET /api/tasks/{id}/scores 明细项（后端实测：联表组装，非 Score 表直出）。
+ * 与 Score 的区别：无 id 主键（以 case_run_id 唯一），附带题目摘要/模型名/状态等联表字段
+ * 与 scored 标记（仅已完成用例返回，未打分的也返回）。
+ */
+export interface TaskScoreItem {
+  case_run_id: number
+  task_id: number
+  question_id: number
+  question_title?: string | null
+  question_dataset?: string | null
+  question_category?: string | null
+  question_difficulty?: string | null
+  model_config_id: number
+  model_name?: string | null
+  status: string
+  is_correct?: number | boolean | null
+  duration_ms?: number | null
+  total_tokens: number
+  /** 是否已有评分记录（false = 尚未打分，objective/judge/human/final_score 均为 null） */
+  scored: boolean
+  objective?: ObjectiveScore | null
+  judge?: JudgeScore | null
+  human?: HumanScore | null
+  final_score?: number | null
 }
 
 /* ============================== 报告 reports ============================== */
@@ -409,49 +482,93 @@ export interface Report {
   created_at?: string | null
 }
 
-/** 单模型聚合指标（GET /api/tasks/{id}/report 中每模型一项） */
-export interface TaskReportModel {
-  model_config_id?: number
-  name?: string
+/** 报告分组聚合指标（模型整体 / by_category / by_difficulty 通用结构，对应 reporter._aggregate_group） */
+export interface ReportGroupMetric {
   total: number
-  success_rate: number
-  avg_duration_ms: number
-  avg_tokens: number
-  tool_success_rate: number
-  objective_score: number
-  judge_avg: {
-    completeness: number
-    reasoning: number
-    logic: number
-  }
-  final_score: number
-  by_category: Record<string, number>
-  by_difficulty: Record<string, number>
+  success: number
+  failed: number
+  /** 以下指标在无数据时为 null（如空分组、无从判分用例） */
+  success_rate?: number | null
+  avg_duration_ms?: number | null
+  avg_tokens?: number | null
+  tool_success_rate?: number | null
+  objective_score?: number | null
+  judge_avg?: {
+    completeness?: number | null
+    reasoning?: number | null
+    logic?: number | null
+  } | null
+  final_score?: number | null
 }
 
-/**
- * GET /api/tasks/{id}/report 返回：每模型聚合 + 排名。
- * SPEC 描述为「每模型 {...} + 排名」，具体包裹结构以后端实现为准。
- */
-export interface TaskReport {
+/** 单模型聚合指标（GET /api/tasks/{id}/report 的 models 元素，后端实测字段名 model_id/model_name） */
+export interface TaskReportModel extends ReportGroupMetric {
+  model_id: number
+  model_name: string
+  /** 分类/难度下钻：键为分类（难度）名，值为同结构聚合指标 */
+  by_category?: Record<string, ReportGroupMetric>
+  by_difficulty?: Record<string, ReportGroupMetric>
+}
+
+/** 报告头部任务元信息（reporter._task_meta） */
+export interface ReportTaskMeta {
+  id: number
+  name: string
+  status: string
+  judge_model_id?: number | null
+  total_cases: number
+  done_cases: number
+  failed_cases: number
+  created_at?: string | null
+  finished_at?: string | null
+}
+
+/** 报告排名项（final_score 降序，null 沉底） */
+export interface ReportRankingItem {
+  rank: number
+  model_id: number
+  model_name: string
+  final_score?: number | null
+}
+
+/** 单任务聚合数据（single 报告主体，也是 compare 报告 tasks 元素） */
+export interface TaskReportData {
+  task: ReportTaskMeta
   models: TaskReportModel[]
-  ranking: Array<{
-    model_config_id: number
-    name?: string
-    final_score: number
-  }>
+  ranking: ReportRankingItem[]
 }
 
-/**
- * GET /api/reports/compare?task_ids=1,2 返回：跨任务/跨模型对比数据。
- * SPEC 未固定结构，此处按任务维度建模，后端实现后对齐。
- */
-export interface CompareReport {
-  tasks: Array<{
+/** GET /api/tasks/{id}/report 返回（后端实测：type/generated_at + 任务元信息 + 模型聚合 + 排名） */
+export interface TaskReport extends TaskReportData {
+  type: "single"
+  generated_at?: string
+}
+
+/** compare 报告的模型视角：每模型跨任务核心指标 + 平均综合分（按平均综合分降序） */
+export interface CompareModelView {
+  model_id: number
+  model_name: string
+  per_task: Array<{
     task_id: number
-    name?: string
-    models: TaskReportModel[]
+    task_name: string
+    total: number
+    success: number
+    success_rate?: number | null
+    objective_score?: number | null
+    final_score?: number | null
   }>
+  avg_final_score?: number | null
+}
+
+/** GET /api/reports/compare?task_ids=1,2 返回（后端实测：任务视角 tasks + 模型视角 models） */
+export interface CompareReport {
+  type: "compare"
+  generated_at?: string
+  task_ids: number[]
+  /** 任务视角：每任务完整聚合（task 元信息 + models + ranking） */
+  tasks: TaskReportData[]
+  /** 模型视角：每模型跨任务对比 */
+  models: CompareModelView[]
 }
 
 /* ============================== 仪表盘 dashboard ============================== */
@@ -489,8 +606,12 @@ export interface GpuInfo {
 export interface ResourceSample {
   /** 采样时间（ISO 字符串或时间戳，以后端为准） */
   time?: string | number
+  /** 后端 scheduler 实测字段名：采样时刻（"YYYY-MM-DDTHH:MM:SS"） */
+  ts?: string
   cpu_percent: number
   mem_percent: number
+  /** 后端实测附带：内存用量（GB），history 元素同样携带 */
+  mem_used_gb?: number
 }
 
 /** GET /api/dashboard/resources 返回 */
@@ -499,6 +620,8 @@ export interface ResourcesInfo {
   mem_percent: number
   mem_used_gb: number
   gpu: GpuInfo[]
+  /** 后端实测附带：资源超阈值暂停派发中（调度器资源保护状态） */
+  paused?: boolean
   history: ResourceSample[]
 }
 
