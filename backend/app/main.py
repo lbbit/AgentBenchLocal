@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from . import config
-from .api import cases, dashboard, datasets, models, questions, settings, tasks
+from .api import cases, dashboard, datasets, models, questions, scores, settings, tasks
 from .database import SessionLocal, engine, init_db
 from .utils.response import fail, ok
 
@@ -33,9 +33,10 @@ ROUTE_TABLE = [
     ("/api/tasks", tasks.router),          # 阶段3：任务调度
     ("/api/cases", cases.router),          # 阶段3：用例详情
     ("/api/dashboard", dashboard.router),  # 阶段3：仪表盘
-    ("/api/settings", settings.router),    # 阶段3：系统设置
-    # ("/api/scores", scores.router),      # 阶段4：打分
-    # ("/api/reports", reports.router),    # 阶段4：报告
+    ("/api/settings", settings.router),   # 阶段3：系统设置
+    ("/api/tasks", scores.router),        # 阶段4：任务打分/报告（与 tasks 同前缀，路径不冲突）
+    ("/api/scores", scores.scores_router),    # 阶段4：人工复核
+    ("/api/reports", scores.reports_router),  # 阶段4：跨任务对比
 ]
 
 

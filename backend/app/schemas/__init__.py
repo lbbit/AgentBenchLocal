@@ -21,6 +21,7 @@ from .task import (
     case_to_dict,
     step_to_dict,
 )
+from .score import ScoreRequest, ReviewRequest
 
 __all__ = [
     "QuestionCreate",
@@ -41,4 +42,6 @@ __all__ = [
     "task_to_dict",
     "case_to_dict",
     "step_to_dict",
+    "ScoreRequest",
+    "ReviewRequest",
 ]
