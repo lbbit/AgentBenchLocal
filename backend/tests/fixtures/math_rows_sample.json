@@ -1,0 +1,23 @@
+{
+  "num_rows_total": 1180,
+  "rows": [
+    {
+      "row_idx": 0,
+      "row": {
+        "problem": "Find the domain of the expression $\\frac{\\sqrt{x-2}}{\\sqrt{5-x}}$.}",
+        "level": "Level 5",
+        "type": "Algebra",
+        "solution": "For the expression to be defined, we need $x-2 \\ge 0$ and $5-x \\ge 0$, so the domain is $\\boxed{[2,5]}$."
+      }
+    },
+    {
+      "row_idx": 1,
+      "row": {
+        "problem": "If $f(x)=\\dfrac{x+4}{x^2+ax+b}$, and $f(x)$ has two vertical asymptotes at $x=1$ and $x=-2$, find the sum of $a$ and $b$.",
+        "level": "Level 1",
+        "type": "Algebra",
+        "solution": "The denominator factors as $(x-1)(x+2)$ so $a=-1$ and $b=-2$, giving a sum of $\\boxed{-3}$."
+      }
+    }
+  ]
+}
