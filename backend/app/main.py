@@ -14,7 +14,7 @@ from sqlalchemy import text
 
 from . import config
 from .api import datasets, models, questions
-from .database import engine, init_db
+from .database import SessionLocal, engine, init_db
 from .utils.response import fail, ok
 
 # 日志：控制台输出，关键服务各自带命名 logger
@@ -40,10 +40,39 @@ ROUTE_TABLE = [
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    """应用启动时建表（幂等）。"""
+    """应用启动时建表（幂等）并恢复遗留的下载任务。"""
     init_db()
+    _recover_orphan_downloads()
     logger.info("数据库初始化完成: %s", config.DB_URL)
     yield
+
+
+def _recover_orphan_downloads():
+    """服务重启后，把遗留的 pending/running 下载任务标记为 failed。
+
+    下载线程随进程消亡，遗留任务永远不会更新；不清理会一直显示 running
+    并阻止同数据集的新下载（start_download 会复用进行中任务）。
+    """
+    from datetime import datetime
+
+    from .models import DownloadJob
+
+    db = SessionLocal()
+    try:
+        orphans = (
+            db.query(DownloadJob)
+            .filter(DownloadJob.status.in_(["pending", "running"]))
+            .all()
+        )
+        for job in orphans:
+            job.status = "failed"
+            job.message = "服务重启导致任务中断，请重新触发下载"
+            job.finished_at = datetime.now()
+        if orphans:
+            db.commit()
+            logger.warning("已清理 %d 个遗留下载任务", len(orphans))
+    finally:
+        db.close()
 
 
 app = FastAPI(title="AgentBench Local", version=config.APP_VERSION, lifespan=lifespan)

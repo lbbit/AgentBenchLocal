@@ -1,0 +1,27 @@
+{
+  "num_rows_total": 688,
+  "rows": [
+    {
+      "row_idx": 0,
+      "row": {
+        "id": "Step 9: I'm a sports enthusiast and I'm interested in attending a greyhound race. Can you give me the race schedule for this week?",
+        "conversations": [
+          {"from": "system", "value": "You are AutoGPT, you can use many tools(functions) to do the following task.\nFirst I will give you the task description, and your task start.\n[{\"name\": \"get_race_schedule\", \"description\": \"Get the race schedule\", \"required_parameters\": [], \"return_parameters\": []}, {\"name\": \"search_venue\", \"description\": \"Search venues\", \"required_parameters\": [], \"return_parameters\": []}]"},
+          {"from": "user", "value": "I'm a sports enthusiast and I'm interested in attending a greyhound race."},
+          {"from": "assistant", "value": "Thought: I need to get the race schedule first. Action: get_race_schedule. Action Input: {}"}
+        ]
+      }
+    },
+    {
+      "row_idx": 1,
+      "row": {
+        "id": "I am a music enthusiast and I need help finding the latest coupons for purchasing musical instruments.",
+        "conversations": [
+          {"from": "system", "value": "[{\"name\": \"find_coupons\", \"description\": \"Find coupons\", \"required_parameters\": [], \"return_parameters\": []}]"},
+          {"from": "user", "value": "Find me coupons for instruments."},
+          {"from": "assistant", "value": "Thought: call find_coupons. Final Answer: here are the coupons."}
+        ]
+      }
+    }
+  ]
+}

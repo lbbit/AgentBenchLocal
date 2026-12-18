@@ -42,8 +42,10 @@ MAX_RETRIES = 2
 BACKOFF_BASE_SECONDS = 1.0
 
 # 连通性测试专用：最小请求参数
+# max_tokens 取 64：测试网关的推理型模型（如 qwen3.8-flash）会先输出思考 token，
+# 过小的 max_tokens 会在可见内容前耗尽（finish_reason=length，reply 为空）
 TEST_TIMEOUT_SECONDS = 30
-TEST_MAX_TOKENS = 16
+TEST_MAX_TOKENS = 64
 
 
 class LLMError(Exception):

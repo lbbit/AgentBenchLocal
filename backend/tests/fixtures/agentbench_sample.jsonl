@@ -1,2 +1,0 @@
-{"id": "agent-001", "instruction": "Use the calculator tool to compute (12 + 8) * 3 and report the final number.", "answer": "60", "tools": ["calculator"]}
-{"id": "agent-002", "question": "Use python_exec to compute the sum of the first 10 positive integers and output the value.", "expected_output": "55", "tools": ["python_exec"]}

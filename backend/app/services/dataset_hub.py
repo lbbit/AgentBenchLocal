@@ -10,10 +10,13 @@
 - content_hash = sha256(dataset+content) 全局去重；网络失败不抛 500，
   一律落 job failed + 明确 message（含手动导入指引）。
 - 数据源实测结论（2026-12，本机网络）：
-  - raw.githubusercontent.com / datasets-server.huggingface.co 直连不可达；
-  - gh-proxy.com（GitHub raw 代理）实测可用：humaneval(164题)/mbpp/gsm8k 均成功；
-  - hf-mirror.com（HF 镜像）实测可用：mmlu data.tar(158MB, 原始CSV) 可下载；
-  - math 仅 parquet 分发（需 pyarrow 重型依赖，不引入），不可达时落 failed 并给指引。
+  - raw.githubusercontent.com 直连不可达，gh-proxy.com 代理实测可用
+    （humaneval 164 题 / mbpp / gsm8k 均成功）；
+  - datasets-server.huggingface.co 实测可用（math 300 题 / mmlu 400 题成功；
+    curl 探测曾误报不可达，以 httpx 实测为准）；
+  - hf-mirror.com 可用（mmlu data.tar 原始 CSV 兜底源，stdlib 可解析）；
+  - toolbench 实测换源为 Yhyu13/ToolBench_toolllama_G123_dfs（test 小样本）；
+  - agentbench 实测换源为 THUDM/AgentBench knowledgegraph/dev.json（20 题）。
 """
 import csv
 import gzip
@@ -21,6 +24,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 import tarfile
 import threading
 from datetime import datetime
@@ -290,83 +294,96 @@ def parse_mmlu_tar(data: bytes, source: str) -> List[dict]:
     return drafts
 
 
-def _first_non_empty(item: dict, keys: List[str]) -> Optional[str]:
-    """从 dict 的多个候选键中取第一个非空字符串值。"""
-    for key in keys:
-        value = item.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-        if isinstance(value, (int, float)):
-            return str(value)
-    return None
+def parse_toolbench_rows(data: bytes, source: str) -> List[dict]:
+    """ToolBench（datasets-server rows，Yhyu13/ToolBench_toolllama_G123_dfs）。
 
-
-def _first_list(item: dict, keys: List[str]) -> Optional[list]:
-    """从 dict 的多个候选键中取第一个列表值。"""
-    for key in keys:
-        value = item.get(key)
-        if isinstance(value, list):
-            return value
-    return None
-
-
-def _parse_generic_agent(data: bytes, source: str, dataset_key: str) -> List[dict]:
-    """toolbench/agentbench 通用防御性解析。
-
-    兼容 rows JSON / JSON 数组 / JSONL；字段名多候选匹配。
-    这两类公开源结构不稳定，解析不出任何题目时抛 ValueError（由调用方落 failed）。
+    行结构：{id: 任务描述, conversations: [{from, value}, ...]}。
+    - content 取 id（去掉 "Step N: " 采样前缀）；
+    - reference_answer 取最后一条 assistant 消息（截断 2000 字）；
+      该数据无干净客观答案，expected_output 置 None，客观判分不可用，
+      留给 LLM-as-Judge 兜底；
+    - tools 从 system 消息中尽力提取函数名（最多 10 个）。
     """
-    items: Optional[List[Any]] = None
-    try:
-        payload = json.loads(data.decode("utf-8", errors="replace"))
-        if isinstance(payload, dict) and isinstance(payload.get("rows"), list):
-            items = [entry.get("row") or {} for entry in payload["rows"]]
-        elif isinstance(payload, list):
-            items = [row for row in payload if isinstance(row, dict)]
-    except ValueError:
-        items = None
-    if items is None:
-        items = []
-        for line in _decode_lines(data):
-            try:
-                parsed = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(parsed, dict):
-                items.append(parsed)
-
     drafts = []
-    for item in items:
-        content = _first_non_empty(item, ["question", "instruction", "prompt", "query", "task", "text"])
-        if not content:
+    for row in _rows_from_payload(data):
+        query = re.sub(r"^Step\s*\d+:\s*", "", str(row.get("id") or "").strip())
+        if not query:
             continue
-        answer = _first_non_empty(item, ["answer", "expected_output", "reference_answer", "target", "output"])
+        conversations = row.get("conversations") or []
+        assistant_values = [
+            str(m.get("value") or "").strip()
+            for m in conversations
+            if isinstance(m, dict) and m.get("from") in ("assistant", "gpt", "chatgpt")
+        ]
+        reference = assistant_values[-1][:2000] if assistant_values else None
+        tool_names: List[str] = []
+        for message in conversations:
+            if not isinstance(message, dict) or message.get("from") != "system":
+                continue
+            for name in re.findall(r'"name"\s*:\s*"([^"]+)"', str(message.get("value") or "")):
+                if name not in tool_names:
+                    tool_names.append(name)
         drafts.append({
-            "title": _first_non_empty(item, ["title", "task_id", "id"]) or f"{dataset_key}-agent",
-            "content": content,
-            "reference_answer": answer,
+            "title": None,
+            "content": query,
+            "reference_answer": reference,
             "metadata": {
-                "tools": _first_list(item, ["tools"]) or ["calculator", "text_search", "python_exec"],
-                "expected_output": answer,
+                "tools": tool_names[:10] or ["calculator", "text_search", "python_exec"],
+                "expected_output": None,
                 "checker": "contains",
                 "answer_type": "agent",
+                "source_task": "toolbench",
             },
-            "difficulty": "medium",
+            "difficulty": "hard",
             "source": source,
         })
     if not drafts:
-        raise ValueError(f"{dataset_key} 数据源结构无法识别，未解析出任何题目")
+        raise ValueError("toolbench 数据源结构无法识别，未解析出任何题目")
     return drafts
 
 
-def parse_toolbench_rows(data: bytes, source: str) -> List[dict]:
-    """ToolBench（datasets-server rows 小样本）。"""
-    return _parse_generic_agent(data, source, "toolbench")
-
-
 def parse_agentbench(data: bytes, source: str) -> List[dict]:
-    """AgentBench（THUDM/AgentBench 仓库原始文件）。"""
-    return _parse_generic_agent(data, source, "agentbench")
+    """AgentBench（THUDM/AgentBench knowledgegraph 任务，JSON 数组）。
+
+    行结构：{question, qid, source, entities, s_expression, actions}。
+    content=question；reference_answer=s_expression（形式化查询，exact 判分）；
+    该任务不使用平台内置工具，tools 置空列表（引擎支持无工具直接回答）。
+    """
+    try:
+        payload = json.loads(data.decode("utf-8", errors="replace"))
+    except ValueError as exc:
+        raise ValueError(f"agentbench 数据源不是合法 JSON: {exc}") from exc
+    if isinstance(payload, dict) and isinstance(payload.get("rows"), list):
+        items = [entry.get("row") or {} for entry in payload["rows"]]
+    elif isinstance(payload, list):
+        items = [row for row in payload if isinstance(row, dict)]
+    else:
+        raise ValueError("agentbench 数据源结构无法识别")
+
+    drafts = []
+    for index, item in enumerate(items, start=1):
+        question = str(item.get("question") or "").strip()
+        s_expression = str(item.get("s_expression") or "").strip()
+        if not question or not s_expression:
+            continue
+        drafts.append({
+            "title": f"AgentBench-KG-{item.get('qid') or index}",
+            "content": question,
+            "reference_answer": s_expression,
+            "metadata": {
+                "tools": [],
+                "expected_output": s_expression,
+                "checker": "exact",
+                "answer_type": "agent",
+                "source_task": "knowledgegraph",
+                "entities": item.get("entities"),
+            },
+            "difficulty": "hard",
+            "source": source,
+        })
+    if not drafts:
+        raise ValueError("agentbench 数据源结构无法识别，未解析出任何题目")
+    return drafts
 
 
 # =====================================================================
@@ -466,9 +483,9 @@ DATASET_CATALOG: List[dict] = [
         "key": "toolbench",
         "name": "ToolBench",
         "category": "agent",
-        "description": "ToolBench 工具调用题集（尝试拉取小样本；公开源结构不稳定）",
+        "description": "ToolBench 工具调用题集（ToolLLaMA G123 查询小样本，上限 50 题；无客观答案，由 LLM 裁判兜底）",
         "sources": [
-            {"url": _hf_rows_url("Adorg/ToolBench", "G1", split="train", length=50), "tier": 0},
+            {"url": _hf_rows_url("Yhyu13/ToolBench_toolllama_G123_dfs", "default", split="test", length=50), "tier": 0},
         ],
         "parser": parse_toolbench_rows,
         "fetch_mode": "first",
@@ -478,12 +495,12 @@ DATASET_CATALOG: List[dict] = [
         "key": "agentbench",
         "name": "AgentBench",
         "category": "agent",
-        "description": "THUDM AgentBench 综合 Agent 能力题集（拉取失败时由 seed.py 内置本地 Agent 题兜底）",
-        "sources": _github("/THUDM/AgentBench/main/data/agentbench.jsonl"),
+        "description": "THUDM AgentBench 知识图谱问答任务（knowledgegraph dev 划分 20 题，s_expression 精确判分）",
+        "sources": _github("/THUDM/AgentBench/main/data/knowledgegraph/dev.json"),
         "parser": parse_agentbench,
         "fetch_mode": "first",
-        "failure_hint": "AgentBench 公开仓库未提供可直接解析的题目文件，"
-                        "请使用批量导入或自定义录入；seed.py 已内置 12 道本地 Agent 工具题兜底。",
+        "failure_hint": "AgentBench 数据文件拉取失败，请使用批量导入或自定义录入；"
+                        "seed.py 已内置 12 道本地 Agent 工具题兜底。",
     },
 ]
 
@@ -533,7 +550,8 @@ def catalog_with_status(db: Session) -> List[dict]:
 # =====================================================================
 
 _HTTP_HEADERS = {"User-Agent": "AgentBenchLocal/0.1 (+local evaluation platform)"}
-_DOWNLOAD_TIMEOUT_SECONDS = 300
+# 细化超时：连接 10s 快速失败（被墙主机不必等满读超时），读 120s 支撑大文件流式下载
+_DOWNLOAD_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 _STREAM_CHUNK_SIZE = 1 << 20  # 1MB
 
 
@@ -554,7 +572,7 @@ def _fetch(url: str, cache_path: Optional[Path] = None) -> bytes:
     """HTTP GET 拉取字节（流式写缓存），gzip 内容按魔数自动解压。"""
     with httpx.Client(
         follow_redirects=True,
-        timeout=_DOWNLOAD_TIMEOUT_SECONDS,
+        timeout=_DOWNLOAD_TIMEOUT,
         headers=_HTTP_HEADERS,
     ) as client:
         with client.stream("GET", url) as resp:

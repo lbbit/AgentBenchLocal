@@ -1,0 +1,18 @@
+[
+  {
+    "question": "what position did pat connaughton, author of did you see that thing? that's sidat-singh! the syracuse walking dream!, play?",
+    "qid": "4300563004000_grailqa",
+    "source": "grailqa",
+    "entities": {"Did you see that thing? That's Sidat-Singh!": "m.09rl290", "Pat Connaughton": "m.0j50kb6"},
+    "s_expression": "(AND basketball.basketball_position (AND (JOIN basketball.basketball_position.players (JOIN (R media_common.quotation.author) m.09rl290)) (JOIN basketball.basketball_position.players m.0j50kb6)))",
+    "actions": ["get_relations(m.09rl290)", "get_neighbors(m.09rl290,media_common.quotation.author)"]
+  },
+  {
+    "question": "what does the abbreviation of the country that hosted the 1936 summer olympics stand for?",
+    "qid": "2191839946280_grailqa",
+    "source": "grailqa",
+    "entities": {"1936 Summer Olympics": "m.01kqn9"},
+    "s_expression": "(AND common.topic.alias (JOIN common.topic.notable_types m.01kqn9))",
+    "actions": ["get_relations(m.01kqn9)"]
+  }
+]

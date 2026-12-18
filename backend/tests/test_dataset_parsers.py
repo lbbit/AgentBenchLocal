@@ -15,6 +15,7 @@ from app.services.dataset_hub import (
     parse_mbpp,
     parse_mmlu_rows,
     parse_mmlu_tar,
+    parse_toolbench_rows,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -117,14 +118,36 @@ def test_parse_mmlu_tar(tmp_path):
     assert drafts[0]["metadata"]["subject"] == "abstract_algebra"
 
 
-def test_parse_agentbench_generic():
-    drafts = parse_agentbench(_read("agentbench_sample.jsonl"), "http://test/agentbench.jsonl")
+def test_parse_toolbench_rows():
+    drafts = parse_toolbench_rows(
+        _read("toolbench_rows_sample.json"),
+        "https://datasets-server.example/rows?dataset=Yhyu13%2FToolBench&config=default&split=test",
+    )
     assert len(drafts) == 2
     first = drafts[0]
-    assert "calculator" in first["content"]
-    assert first["reference_answer"] == "60"
-    assert first["metadata"]["tools"] == ["calculator"]
-    assert first["metadata"]["checker"] == "contains"
+    # content 取 id 并去掉 "Step 9: " 采样前缀
+    assert first["content"].startswith("I'm a sports enthusiast")
+    # reference_answer 取最后一条 assistant 消息
+    assert "get_race_schedule" in first["reference_answer"]
+    # tools 从 system 消息提取函数名
+    assert first["metadata"]["tools"] == ["get_race_schedule", "search_venue"]
+    # 无干净客观答案：expected_output 为 None，交给 LLM 裁判
+    assert first["metadata"]["expected_output"] is None
+    assert first["difficulty"] == "hard"
+
+
+def test_parse_agentbench_kg():
+    drafts = parse_agentbench(_read("agentbench_kg_sample.json"), "http://test/dev.json")
+    assert len(drafts) == 2
+    first = drafts[0]
+    assert "pat connaughton" in first["content"]
+    # reference_answer = s_expression（形式化查询，exact 判分）
+    assert first["reference_answer"].startswith("(AND basketball.basketball_position")
+    assert first["metadata"]["checker"] == "exact"
+    assert first["metadata"]["expected_output"] == first["reference_answer"]
+    # KG 任务不使用平台内置工具
+    assert first["metadata"]["tools"] == []
+    assert first["metadata"]["source_task"] == "knowledgegraph"
 
 
 def test_parse_agentbench_unrecognized_raises():
