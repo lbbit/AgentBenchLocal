@@ -29,3 +29,8 @@ logs/
 
 # 冒烟测试截图（本地生成证据，不入库）
 .smoke/
+
+# 阶段5测试本地生成证据（不入库）
+scripts/phase5_out/
+scripts/phase5_*_result.json
+scripts/phase5_c4_snapshot.json
