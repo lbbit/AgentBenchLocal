@@ -1,0 +1,189 @@
+"""OpenAI 兼容 LLM 客户端封装（SPEC 6.2）。
+
+- chat(model_cfg, messages, tools, temperature, max_tokens, timeout)：
+  返回统一结构 {content, tool_calls, usage, finish_reason, raw}；
+- test_connectivity(model_cfg)：发送最小 "ping" 请求，返回 {ok, latency_ms, reply, error}；
+- 异常分类：timeout/auth/rate_limit/connection/api/unknown；
+- 重试策略：仅对可重试分类（超时/限流/连接）做指数退避，最多重试 2 次
+  （共 3 次尝试）；认证/参数错误快速失败，不重试。
+
+说明：openai SDK 自带重试在此关闭（max_retries=0），由本模块统一控制退避节奏，
+避免 SDK 内部重试与本层重试叠加导致超长等待。
+"""
+import logging
+import time
+from typing import Any, Optional
+
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AuthenticationError,
+    OpenAI,
+    RateLimitError,
+)
+
+logger = logging.getLogger("agentbench.llm")
+
+# ---- 异常分类常量 ----
+CATEGORY_TIMEOUT = "timeout"
+CATEGORY_AUTH = "auth"
+CATEGORY_RATE_LIMIT = "rate_limit"
+CATEGORY_CONNECTION = "connection"
+CATEGORY_API = "api"
+CATEGORY_UNKNOWN = "unknown"
+
+# 可重试的分类（认证错误重试无意义，快速失败）
+RETRYABLE_CATEGORIES = {CATEGORY_TIMEOUT, CATEGORY_RATE_LIMIT, CATEGORY_CONNECTION}
+
+# 最多重试 2 次（首次 + 2 次重试 = 3 次尝试）
+MAX_RETRIES = 2
+# 指数退避基数（秒）：第 1 次重试等 1s，第 2 次等 2s
+BACKOFF_BASE_SECONDS = 1.0
+
+# 连通性测试专用：最小请求参数
+TEST_TIMEOUT_SECONDS = 30
+TEST_MAX_TOKENS = 16
+
+
+class LLMError(Exception):
+    """统一 LLM 调用异常，携带分类，供调度器（后续阶段）决定是否重试。"""
+
+    def __init__(self, category: str, message: str):
+        super().__init__(message)
+        self.category = category
+        self.message = message
+
+    def __str__(self) -> str:
+        return f"[{self.category}] {self.message}"
+
+
+def classify_exception(exc: Exception) -> str:
+    """把 openai SDK 异常映射为分类常量。"""
+    if isinstance(exc, APITimeoutError):
+        return CATEGORY_TIMEOUT
+    if isinstance(exc, AuthenticationError):
+        return CATEGORY_AUTH
+    if isinstance(exc, RateLimitError):
+        return CATEGORY_RATE_LIMIT
+    if isinstance(exc, APIConnectionError):
+        return CATEGORY_CONNECTION
+    if isinstance(exc, APIStatusError):
+        return CATEGORY_API
+    return CATEGORY_UNKNOWN
+
+
+def _build_client(model_cfg: Any) -> OpenAI:
+    """按模型配置构建 OpenAI 客户端（base_url/api_key 可覆盖）。
+
+    model_cfg 只要求具备 base_url/api_key/timeout 属性（ORM 对象或等价结构均可）。
+    """
+    timeout = getattr(model_cfg, "timeout", None) or 180
+    return OpenAI(
+        base_url=getattr(model_cfg, "base_url", None),
+        api_key=getattr(model_cfg, "api_key", None) or "EMPTY",
+        timeout=timeout,
+        max_retries=0,  # 关闭 SDK 内部重试，由本模块统一控制
+    )
+
+
+def _normalize_response(resp: Any) -> dict:
+    """把 openai 响应归一化为统一结构（SPEC 6.2）。"""
+    choice = resp.choices[0] if getattr(resp, "choices", None) else None
+    message = choice.message if choice else None
+
+    tool_calls = None
+    if message is not None and getattr(message, "tool_calls", None):
+        tool_calls = [
+            {
+                "id": tc.id,
+                "type": "function",
+                "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+            }
+            for tc in message.tool_calls
+        ]
+
+    usage = getattr(resp, "usage", None)
+    return {
+        "content": message.content if message is not None else None,
+        "tool_calls": tool_calls,
+        "usage": {
+            "prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
+            "completion_tokens": getattr(usage, "completion_tokens", 0) or 0,
+        },
+        "finish_reason": choice.finish_reason if choice else None,
+        # SPEC 要求保留 raw 原始响应（进程内调试用，不序列化入库）
+        "raw": resp,
+    }
+
+
+def chat(
+    model_cfg: Any,
+    messages: list,
+    tools: Optional[list] = None,
+    temperature: Optional[float] = None,
+    max_tokens: Optional[int] = None,
+    timeout: Optional[int] = None,
+) -> dict:
+    """对话补全（含 function calling），失败按分类重试。
+
+    参数为 None 时回退到 model_cfg 的对应配置。
+    抛出 LLMError（携带 category）。
+    """
+    client = _build_client(model_cfg)
+    kwargs: dict = {
+        "model": model_cfg.model_id,
+        "messages": messages,
+        "temperature": model_cfg.temperature if temperature is None else temperature,
+        "max_tokens": model_cfg.max_tokens if max_tokens is None else max_tokens,
+        "timeout": model_cfg.timeout if timeout is None else timeout,
+    }
+    if tools:
+        kwargs["tools"] = tools
+
+    last_error: Optional[LLMError] = None
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            resp = client.chat.completions.create(**kwargs)
+            return _normalize_response(resp)
+        except Exception as exc:  # noqa: BLE001 统一分类后决定是否重试
+            category = classify_exception(exc)
+            last_error = LLMError(category, str(exc) or type(exc).__name__)
+            # 不可重试分类，或已达最大重试次数 → 直接抛出
+            if category not in RETRYABLE_CATEGORIES or attempt >= MAX_RETRIES:
+                logger.error("LLM 调用失败(%s)，不再重试: %s", category, last_error)
+                raise last_error from exc
+            wait_seconds = BACKOFF_BASE_SECONDS * (2 ** attempt)
+            logger.warning(
+                "LLM 调用失败(%s)，%.1fs 后重试(%d/%d): %s",
+                category, wait_seconds, attempt + 1, MAX_RETRIES, last_error,
+            )
+            time.sleep(wait_seconds)
+    # 循环正常结束不可能到达（最后一次必 raise），防御性抛出
+    raise last_error or LLMError(CATEGORY_UNKNOWN, "LLM 调用失败")
+
+
+def test_connectivity(model_cfg: Any) -> dict:
+    """连通性测试：发送最小 "ping" 请求。
+
+    返回 {ok, latency_ms, reply, error}；任何异常都归一化为 ok=False，
+    绝不向上抛（供 API 层直接返回）。
+    """
+    start = time.monotonic()
+    try:
+        result = chat(
+            model_cfg,
+            messages=[{"role": "user", "content": "ping"}],
+            temperature=0,
+            max_tokens=TEST_MAX_TOKENS,
+            timeout=min(getattr(model_cfg, "timeout", None) or TEST_TIMEOUT_SECONDS, TEST_TIMEOUT_SECONDS),
+        )
+        latency_ms = int((time.monotonic() - start) * 1000)
+        reply = (result.get("content") or "").strip()
+        return {"ok": True, "latency_ms": latency_ms, "reply": reply[:200], "error": None}
+    except LLMError as exc:
+        latency_ms = int((time.monotonic() - start) * 1000)
+        return {"ok": False, "latency_ms": latency_ms, "reply": None, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001 连通性测试吞掉一切异常，转为结构化失败
+        latency_ms = int((time.monotonic() - start) * 1000)
+        return {"ok": False, "latency_ms": latency_ms, "reply": None, "error": f"[unknown] {exc}"}
