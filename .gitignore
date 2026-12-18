@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+backend/.venv/
+venv/
+.pytest_cache/
+
+# 数据与密钥（本地生成，不入库）
+backend/data/
+.env
+.env.*
+*.db
+
+# Node
+node_modules/
+frontend/dist/
+*.local
+
+# IDE / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 日志
+*.log
+logs/
+
+# 冒烟测试截图（本地生成证据，不入库）
+.smoke/
