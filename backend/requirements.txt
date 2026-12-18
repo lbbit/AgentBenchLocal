@@ -1,0 +1,10 @@
+# AgentBench Local backend dependencies (keep minimal; no heavy deps like celery/redis/docker)
+fastapi
+uvicorn[standard]
+sqlalchemy>=2.0
+pydantic>=2
+httpx
+openai>=1.30
+psutil
+python-multipart
+pytest
