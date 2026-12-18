@@ -1,0 +1,95 @@
+"""FastAPI 入口：CORS、统一异常处理、路由注册（列表模式便于扩展）、静态资源托管。
+
+后续阶段（tasks/cases/scores/reports/dashboard/settings）只需在 ROUTE_TABLE
+追加一行 (prefix, router) 即可完成注册。
+"""
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+
+from . import config
+from .api import datasets, models, questions
+from .database import engine, init_db
+from .utils.response import fail, ok
+
+# 日志：控制台输出，关键服务各自带命名 logger
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger("agentbench.main")
+
+# ---- 路由注册表（列表模式：后续阶段在此追加即可）----
+ROUTE_TABLE = [
+    ("/api/questions", questions.router),
+    ("/api/datasets", datasets.router),
+    ("/api/models", models.router),
+    # ("/api/tasks", tasks.router),        # 阶段3：任务调度
+    # ("/api/cases", cases.router),        # 阶段3：用例详情
+    # ("/api/scores", scores.router),      # 阶段4：打分
+    # ("/api/reports", reports.router),    # 阶段4：报告
+    # ("/api/dashboard", dashboard.router),  # 阶段4：仪表盘
+    # ("/api/settings", settings.router),  # 阶段4：设置
+]
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    """应用启动时建表（幂等）。"""
+    init_db()
+    logger.info("数据库初始化完成: %s", config.DB_URL)
+    yield
+
+
+app = FastAPI(title="AgentBench Local", version=config.APP_VERSION, lifespan=lifespan)
+
+# CORS：本地前后端分离开发，放开所有来源（不需要 cookie 凭证）
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+for prefix, router in ROUTE_TABLE:
+    app.include_router(router, prefix=prefix)
+
+
+@app.get("/api/health")
+def health():
+    """健康检查：验证 DB 连通性。"""
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as exc:  # noqa: BLE001 健康检查需把任何 DB 异常转为可读响应
+        logger.error("健康检查数据库连接失败: %s", exc)
+        return fail(f"数据库连接失败: {exc}")
+    return ok({"status": "ok", "version": config.APP_VERSION, "db": "ok"})
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    """全局兜底异常：任何未捕获异常返回统一 fail 响应（HTTP 200，code=1）并记录日志。"""
+    logger.exception("未捕获异常 %s %s", request.method, request.url.path)
+    return JSONResponse(status_code=200, content=fail(f"服务器内部错误: {exc}"))
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    """参数校验失败也遵循统一响应契约（HTTP 200 + code=1）。"""
+    logger.warning("参数校验失败 %s %s: %s", request.method, request.url.path, exc.errors())
+    return JSONResponse(status_code=200, content=fail(f"参数校验失败: {exc.errors()}"))
+
+
+# 前端构建产物托管：存在才挂载，且必须放在 API 路由之后避免遮蔽 /api
+if config.FRONTEND_DIST_DIR.is_dir():
+    from fastapi.staticfiles import StaticFiles
+
+    app.mount("/", StaticFiles(directory=str(config.FRONTEND_DIST_DIR), html=True), name="frontend")
+    logger.info("已挂载前端静态资源: %s", config.FRONTEND_DIST_DIR)
