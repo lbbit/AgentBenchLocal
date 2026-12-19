@@ -5,6 +5,8 @@
 import httpx
 import openai
 import pytest
+from openai import BadRequestError
+from types import SimpleNamespace
 
 from app.services import llm_client
 from app.services.llm_client import (
@@ -66,14 +68,14 @@ def _ok_response(content="pong"):
 class _ModelCfg:
     """duck typing 模型配置（与 api/models._TransientModelConfig 同构）。"""
 
-    def __init__(self, timeout=30):
+    def __init__(self, timeout=30, max_tokens=512):
         self.name = "测试模型"
         self.base_url = "http://test/v1"
         self.api_key = "sk-test"
         self.model_id = "fake-model"
         self.timeout = timeout
         self.temperature = 0.7
-        self.max_tokens = 512
+        self.max_tokens = max_tokens
 
 
 class _FakeCompletions:
@@ -83,10 +85,12 @@ class _FakeCompletions:
         self._outcomes = list(outcomes)
         self.calls = 0
         self.timeouts = []
+        self.kwargs_list = []
 
     def create(self, **kwargs):
         self.calls += 1
         self.timeouts.append(kwargs.get("timeout"))
+        self.kwargs_list.append(kwargs)
         outcome = self._outcomes[min(self.calls - 1, len(self._outcomes) - 1)]
         if isinstance(outcome, Exception):
             raise outcome
@@ -297,6 +301,198 @@ def test_connectivity_success(monkeypatch, no_sleep):
     assert result["ok"] is True
     assert result["reply"] == "pong"
     assert result["error"] is None
+
+
+# ---------------------------------------------------------------------
+# 流式模式（stream=True）：长文本生成绕过网关空闲超时（504）
+# ---------------------------------------------------------------------
+
+
+def _chunk(content=None, tool_calls=None, finish_reason=None, usage=None):
+    """构造流式响应的单个 chunk（SimpleNamespace 模拟 SDK 对象）。"""
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=content, tool_calls=tool_calls),
+            finish_reason=finish_reason,
+        )],
+        usage=usage,
+    )
+
+
+def _tool_delta(index=0, tc_id=None, name=None, arguments=None):
+    from types import SimpleNamespace
+    return SimpleNamespace(
+        index=index, id=tc_id,
+        function=SimpleNamespace(name=name, arguments=arguments),
+    )
+
+
+def test_chat_stream_accumulates_content_and_usage(monkeypatch, no_sleep):
+    """流式：分片 content 拼接、末块 usage 聚合，请求携带 stream 参数。"""
+    chunks = [
+        _chunk(content="<!DOCTYPE"),
+        _chunk(content=" html><html>"),
+        _chunk(finish_reason="stop"),
+        _chunk(usage=SimpleNamespace(prompt_tokens=100, completion_tokens=2000)),
+    ]
+    holder = _install_fake_client(monkeypatch, [chunks])
+    result = chat(_ModelCfg(), [{"role": "user", "content": "写个网页"}], stream=True)
+    assert result["content"] == "<!DOCTYPE html><html>"
+    assert result["usage"] == {"prompt_tokens": 100, "completion_tokens": 2000}
+    assert result["finish_reason"] == "stop"
+    kwargs = holder["client"].chat_completions().kwargs_list[0]
+    assert kwargs["stream"] is True
+    assert kwargs["stream_options"] == {"include_usage": True}
+
+
+def test_chat_non_stream_does_not_pass_stream_kwarg(monkeypatch, no_sleep):
+    """默认非流式：请求不得携带 stream/stream_options（行为不变）。"""
+    holder = _install_fake_client(monkeypatch, [_ok_response()])
+    chat(_ModelCfg(), [{"role": "user", "content": "ping"}])
+    kwargs = holder["client"].chat_completions().kwargs_list[0]
+    assert "stream" not in kwargs
+    assert "stream_options" not in kwargs
+
+
+def test_chat_stream_tool_calls_accumulate(monkeypatch, no_sleep):
+    """流式 function calling：跨块 tool_calls 增量按 index 合并、arguments 拼接。"""
+    chunks = [
+        _chunk(tool_calls=[_tool_delta(0, tc_id="call_1", name="run_python",
+                                       arguments='{"code":')]),
+        _chunk(tool_calls=[_tool_delta(0, arguments='"print(1)}"')]),
+        _chunk(tool_calls=[_tool_delta(1, tc_id="call_2", name="calculator",
+                                       arguments='{"expr":"1+1"}')]),
+        _chunk(finish_reason="tool_calls"),
+    ]
+    _install_fake_client(monkeypatch, [chunks])
+    result = chat(_ModelCfg(), [{"role": "user", "content": "算一下"}], stream=True)
+    calls = result["tool_calls"]
+    assert [c["id"] for c in calls] == ["call_1", "call_2"]
+    assert calls[0]["function"]["name"] == "run_python"
+    assert calls[0]["function"]["arguments"] == '{"code":"print(1)}"'
+    assert calls[1]["function"]["arguments"] == '{"expr":"1+1"}'
+    assert result["finish_reason"] == "tool_calls"
+
+
+def test_chat_stream_midstream_failure_retries(monkeypatch, no_sleep):
+    """流式中途断流（连接类可重试错误）：按分类重试，第二次成功。"""
+    def _broken_stream():
+        yield _chunk(content="部分内容")
+        raise _connection_error()
+
+    holder = _install_fake_client(monkeypatch, [_broken_stream(), [_chunk(content="完整")]])
+    result = chat(_ModelCfg(timeout=30), [{"role": "user", "content": "写"}], stream=True)
+    assert result["content"] == "完整"
+    assert holder["client"].chat_completions().calls == 2
+    assert no_sleep == [1.0]
+
+
+def test_chat_stream_midstream_api_error_no_retry(monkeypatch, no_sleep):
+    """流式中途 5xx（api 类不可重试）：直接抛出，不重试（与既有策略一致）。"""
+    def _broken_stream():
+        yield _chunk(content="部分内容")
+        raise _status_error(502, "Error code: 502 - upstream reset")
+
+    holder = _install_fake_client(monkeypatch, [_broken_stream()])
+    with pytest.raises(LLMError) as exc_info:
+        chat(_ModelCfg(timeout=30), [{"role": "user", "content": "写"}], stream=True)
+    assert exc_info.value.category == CATEGORY_API
+    assert holder["client"].chat_completions().calls == 1
+    assert no_sleep == []
+
+
+def test_chat_stream_fallback_without_stream_options(monkeypatch, no_sleep):
+    """网关不认识 stream_options（400）：去掉该参数重试一次并成功。"""
+    chunks = [_chunk(content="ok"), _chunk(usage=SimpleNamespace(prompt_tokens=1,
+                                                                completion_tokens=1))]
+    holder = _install_fake_client(monkeypatch, [
+        BadRequestError("stream_options is not supported",
+                        response=_response(400), body=None),
+        chunks,
+    ])
+    result = chat(_ModelCfg(), [{"role": "user", "content": "ping"}], stream=True)
+    assert result["content"] == "ok"
+    calls = holder["client"].chat_completions().kwargs_list
+    assert len(calls) == 2
+    assert "stream_options" in calls[0]
+    assert "stream_options" not in calls[1]
+    assert calls[1]["stream"] is True
+
+
+def test_chat_504_error_contains_gateway_hint(monkeypatch, no_sleep):
+    """504 网关超时：错误信息附带可操作的排查提示。"""
+    _install_fake_client(monkeypatch, [_status_error(504, "Error code: 504")])
+    with pytest.raises(LLMError) as exc_info:
+        chat(_ModelCfg(), [{"role": "user", "content": "ping"}])
+    assert exc_info.value.category == CATEGORY_API
+    assert "网关超时" in exc_info.value.message
+    assert "流式" in exc_info.value.message
+
+
+# ---------------------------------------------------------------------
+# 400 上下文超长：max_tokens 自动降档重试
+# ---------------------------------------------------------------------
+
+
+def _context_length_error():
+    return BadRequestError(
+        "Error code: 400 - invalid request: This model's maximum context length "
+        "is 262144 tokens. However, you requested 262584 tokens",
+        response=_response(400), body=None,
+    )
+
+
+def test_chat_context_length_error_shrinks_max_tokens(monkeypatch, no_sleep):
+    """max_tokens=256000 + 输入超窗口（400）：自动降到 32768 重试成功。"""
+    holder = _install_fake_client(monkeypatch, [_context_length_error(), _ok_response()])
+    result = chat(_ModelCfg(max_tokens=256000), [{"role": "user", "content": "写"}])
+    assert result["content"] == "pong"
+    calls = holder["client"].chat_completions().kwargs_list
+    assert calls[0]["max_tokens"] == 256000
+    assert calls[1]["max_tokens"] == 32768
+
+
+def test_chat_stream_context_length_error_shrinks(monkeypatch, no_sleep):
+    """流式同样适用：降档后保持 stream 参数。"""
+    chunks = [_chunk(content="ok")]
+    holder = _install_fake_client(monkeypatch, [_context_length_error(), chunks])
+    result = chat(_ModelCfg(max_tokens=256000), [{"role": "user", "content": "写"}], stream=True)
+    assert result["content"] == "ok"
+    calls = holder["client"].chat_completions().kwargs_list
+    assert calls[1]["max_tokens"] == 32768
+    assert calls[1]["stream"] is True
+
+
+def test_chat_context_length_error_exhausted_raises_with_hint(monkeypatch, no_sleep):
+    """max_tokens 已低于最小档位仍超长：报错并附可读提示。"""
+    _install_fake_client(monkeypatch, [_context_length_error()])
+    with pytest.raises(LLMError) as exc_info:
+        chat(_ModelCfg(max_tokens=1024), [{"role": "user", "content": "写"}])
+    assert exc_info.value.category == CATEGORY_API
+    assert "上下文长度不足" in exc_info.value.message
+
+
+def test_chat_other_bad_request_does_not_shrink(monkeypatch, no_sleep):
+    """非上下文类 400：不降档，直接按原分类报错。"""
+    holder = _install_fake_client(monkeypatch, [
+        BadRequestError("invalid api key format", response=_response(400), body=None),
+    ])
+    with pytest.raises(LLMError) as exc_info:
+        chat(_ModelCfg(max_tokens=256000), [{"role": "user", "content": "写"}])
+    assert holder["client"].chat_completions().calls == 1
+    assert "上下文长度不足" not in exc_info.value.message
+
+
+def test_chat_max_attempts_uses_full_budget_per_attempt(monkeypatch, no_sleep):
+    """max_attempts=1：单次尝试用满全部超时预算（流式长生成专用）。"""
+    holder = _install_fake_client(monkeypatch, [_ok_response()])
+    chat(_ModelCfg(timeout=600), [{"role": "user", "content": "写"}],
+         timeout=600, max_attempts=1)
+    completions = holder["client"].chat_completions()
+    assert completions.calls == 1
+    # 单次尝试拿到全部 600s 预算，而不是 plan_attempts 拆分的 199s
+    assert completions.timeouts[0] == pytest.approx(600.0)
 
 
 # ---------------------------------------------------------------------

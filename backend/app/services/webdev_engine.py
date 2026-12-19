@@ -72,7 +72,14 @@ def read_work_html(case_run_id: int) -> Optional[str]:
 
 
 def extract_html(text: str) -> Optional[str]:
-    """从模型响应提取完整 HTML：DOCTYPE 优先 → <html> 包裹 → 围栏内全文。"""
+    """从模型响应提取完整 HTML。
+
+    优先级：完整文档（DOCTYPE/<html> 到 </html>）→ 围栏内全文 →
+    多文档/未闭合兜底。思考型模型可能在一次回复里反复"重建"页面，
+    产生多段 <!DOCTYPE/<html> 且最后一段未闭合（实测 qwen3.8-flash
+    单响应 230KB 重建 2 次且无 </html>），此时按文档起点切分取最长段，
+    缺闭合标签时补齐（浏览器对未闭合 HTML 高度容错）。
+    """
     if not text:
         return None
     match = _DOCTYPE_RE.search(text)
@@ -86,7 +93,30 @@ def extract_html(text: str) -> Optional[str]:
         body = fence.group(1).strip()
         if "<html" in body.lower() or "<body" in body.lower():
             return body
-    return None
+    # 多文档/未闭合兜底：按 <!DOCTYPE/<html> 起点切分，取最长段并补闭合
+    matches = list(re.finditer(r"<!DOCTYPE\s+html|<html\b", text, re.IGNORECASE))
+    starts = []
+    for index, m in enumerate(matches):
+        # 紧邻 DOCTYPE（仅 ">" 与空白间隔）的 <html> 不重复切分，避免文档头被拆成短段
+        if (not m.group(0).lower().startswith("<!doctype")
+                and index > 0
+                and matches[index - 1].group(0).lower().startswith("<!doctype")
+                and not text[matches[index - 1].end():m.start()].strip("> \t\r\n")):
+            continue
+        starts.append(m.start())
+    if not starts:
+        return None
+    segments = []
+    for index, start in enumerate(starts):
+        end = starts[index + 1] if index + 1 < len(starts) else len(text)
+        segments.append(text[start:end])
+    best = max(segments, key=len)
+    lower = best.lower()
+    if "</html>" not in lower:
+        if "</body>" not in lower:
+            best += "\n</body>"
+        best += "\n</html>"
+    return best.strip()
 
 
 @dataclass
@@ -126,8 +156,20 @@ def _normalize_config(agent_config, question) -> WebDevConfig:
 
 
 # 前端生成单请求超时下限（秒）：整页 HTML 生成耗时显著高于普通对话，
-# 模型配置的 timeout（常为 180s）不够用，取两者较大值
-WEBDEV_MIN_REQUEST_TIMEOUT = 420
+# 模型配置的 timeout（常为 180s）不够用，取两者较大值。
+# 生成走流式（stream=True）：token 持续流动，网关不会因"长时间无完整响应"
+# 判定空闲超时返回 504（实测部分网关对非流式请求有 60s 硬限制，流式可绕过）；
+# 该超时此时约束的是块间最大间隔与单次尝试总时长。思考型模型首内容前
+# 静默期长（实测 GLM ~140s、qwen ~490s），取 900s 留足余量。
+WEBDEV_MIN_REQUEST_TIMEOUT = 900
+
+# 前端生成单次补全的 max_tokens 上限：思考型模型（如 GLM-5.3-Flash）的
+# 思考 token 计入 max_tokens 配额（实测简单题思考即耗 ~1.8 万 token，复杂题
+# 可达 3 万+），上限过小会导致"思考耗尽配额、正文 0 字符"。取 200000：
+# GLM 262k 上下文窗口内（提示词 ~6.5k + 200k < 262k）给思考留足空间；
+# 小上下文模型超出窗口时由 llm_client 的 400 自动降档兜底。
+# 不透传模型配置的 max_tokens（用户常配 256000，加提示词即超窗口被 400 拒绝）。
+WEBDEV_MAX_COMPLETION_TOKENS = 200000
 
 
 def _chat(model_cfg, messages: List[dict], cfg: WebDevConfig, usage: Dict[str, int]) -> tuple:
@@ -136,8 +178,12 @@ def _chat(model_cfg, messages: List[dict], cfg: WebDevConfig, usage: Dict[str, i
     model_timeout = getattr(model_cfg, "timeout", None) or 0
     request_timeout = max(model_timeout, cfg.time_budget_seconds, WEBDEV_MIN_REQUEST_TIMEOUT)
     try:
+        # 流式 + 单次尝试用满预算：整页生成本就耗时数分钟，且思考型模型
+        # 首内容前有长静默期，拆分预算重试只会制造误超时（用例级重试兜底）
         response = llm_client.chat(model_cfg, messages, temperature=cfg.temperature,
-                                   timeout=request_timeout)
+                                   timeout=request_timeout, stream=True,
+                                   max_tokens=WEBDEV_MAX_COMPLETION_TOKENS,
+                                   max_attempts=1)
     except llm_client.LLMError as exc:
         # 与 agent_engine 相同的异常映射（网络/认证/限流 → EngineError 子类）
         from .agent_engine import (
@@ -215,7 +261,12 @@ def run_webdev_case(question, model_cfg, agent_config, case_run_id: int,
         if extracted is None:
             # 首轮拿不到 HTML 直接失败；改进轮拿不到则沿用上一版
             if html is None:
-                raise EngineError(f"第 {round_no} 轮模型未返回有效 HTML（响应 {len(content)} 字符）")
+                hint = ""
+                if response.get("finish_reason") == "length":
+                    hint = ("；输出被 max_tokens 截断（思考型模型的思考 token 也计入配额），"
+                            "请增大 max_tokens 上限或更换模型")
+                raise EngineError(
+                    f"第 {round_no} 轮模型未返回有效 HTML（响应 {len(content)} 字符）{hint}")
             _record(steps, step_logger, type="system",
                     content=f"第 {round_no} 轮未返回有效 HTML，沿用上一版",
                     duration_ms=duration_ms)

@@ -45,6 +45,42 @@ class TestExtractHtml:
         assert webdev_engine.extract_html("抱歉，我无法完成该任务。") is None
         assert webdev_engine.extract_html("") is None
 
+    def test_complete_document_wins_over_longer_unclosed(self):
+        """已有完整闭合文档时优先返回它（即使后面有更长的未闭合重建段）。"""
+        stub = "<!DOCTYPE html>\n<html><body>stub</body></html>"
+        rebuilt = (
+            "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head><title>2048</title>"
+            "<style>body{margin:0}</style></head>\n<body><div id=\"app\"></div>"
+            "<script>const grid=[];</script>"
+        )
+        text = f"{stub}\n<!-- rebuild -->\n{rebuilt}"
+        extracted = webdev_engine.extract_html(text)
+        assert extracted is not None
+        assert extracted == stub
+
+    def test_unclosed_single_document_gets_closed(self):
+        """唯一文档未闭合（思考型模型截断场景）：取段并补 </body></html>。"""
+        text = (
+            "前导说明\n<!DOCTYPE html>\n<html>\n<head><title>t</title></head>\n"
+            "<body><div>内容</div>\n（响应在此被截断"
+        )
+        extracted = webdev_engine.extract_html(text)
+        assert extracted is not None
+        assert extracted.startswith("<!DOCTYPE html>")
+        assert extracted.endswith("</body>\n</html>")
+        assert "前导说明" not in extracted
+
+    def test_unclosed_prefers_longest_segment(self):
+        """多段未闭合：丢弃前面的残段，取最长的重建段。"""
+        frag1 = "<html><body><div>残段</div>"
+        frag2 = ("<html lang=\"en\">\n<head><style>.a{color:red}</style></head>\n"
+                 "<body><main>" + "x" * 500 + "</main>")
+        text = f"{frag1}\n<!-- rebuild -->\n{frag2}"
+        extracted = webdev_engine.extract_html(text)
+        assert extracted is not None
+        assert "残段" not in extracted
+        assert extracted.endswith("</body>\n</html>")
+
 
 # ---------------------------------------------------------------------
 # 成品落盘：work_html_path / read_work_html
@@ -120,6 +156,34 @@ class TestRunWebdevCase:
         with pytest.raises(webdev_engine.EngineError):
             webdev_engine.run_webdev_case(_fake_question(), _FakeModel(), None, 999004)
 
+    def test_chat_kwargs_stream_single_attempt_capped_tokens(self, monkeypatch):
+        """生成调用必须：流式、单次尝试用满预算、max_tokens 用引擎上限。"""
+        captured = {}
+
+        def fake_chat(model_cfg, messages, **kwargs):
+            captured.update(kwargs)
+            return {"content": DOCTYPE_HTML, "usage": {}}
+
+        monkeypatch.setattr(webdev_engine.llm_client, "chat", fake_chat)
+        try:
+            webdev_engine.run_webdev_case(_fake_question(), _FakeModel(), None, 999005)
+        finally:
+            webdev_engine.work_html_path(999005).unlink(missing_ok=True)
+        assert captured.get("stream") is True
+        assert captured.get("max_attempts") == 1
+        assert captured.get("max_tokens") == webdev_engine.WEBDEV_MAX_COMPLETION_TOKENS
+        assert captured.get("timeout", 0) >= webdev_engine.WEBDEV_MIN_REQUEST_TIMEOUT
+
+    def test_truncated_output_error_has_hint(self, monkeypatch):
+        """finish_reason=length 且无 HTML：报错附 max_tokens 截断提示。"""
+        def fake_chat(model_cfg, messages, **kwargs):
+            return {"content": "", "finish_reason": "length", "usage": {}}
+
+        monkeypatch.setattr(webdev_engine.llm_client, "chat", fake_chat)
+        with pytest.raises(webdev_engine.EngineError) as exc_info:
+            webdev_engine.run_webdev_case(_fake_question(), _FakeModel(), None, 999006)
+        assert "max_tokens" in str(exc_info.value)
+
     def test_config_from_metadata(self):
         question = _fake_question(metadata={"max_rounds": 9, "time_budget_seconds": 30, "temperature": 0.5})
         cfg = webdev_engine._normalize_config(None, question)
@@ -154,6 +218,15 @@ class TestParseWebdevJudge:
     def test_embedded_json(self):
         text = "评分如下：" + json.dumps(VALID_JUDGE, ensure_ascii=False) + " 以上。"
         assert webdev_judge.parse_webdev_judge(text)["visual"] == 20
+
+    def test_raw_control_chars_in_strings(self):
+        """evidence 长文本含裸换行（非法 JSON 控制字符）：strict=False 容忍并解析。"""
+        text = ('{"visual": 23, "functional": 23, "interaction": 16, "code_quality": 12, '
+                '"creativity": 13, "evidence": {"visual": "第一行\n第二行"}, '
+                '"reason": "总评"}')
+        judge = webdev_judge.parse_webdev_judge(text)
+        assert judge is not None
+        assert judge["total"] == 87.0
 
     def test_clamped_to_dimension_max(self):
         parsed = dict(VALID_JUDGE, visual=99, interaction=-5)

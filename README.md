@@ -10,7 +10,7 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![React](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![SQLite](https://img.shields.io/badge/SQLite-3-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-[![Tests](https://img.shields.io/badge/tests-329%20passed-brightgreen)](#-测试与质量)
+[![Tests](https://img.shields.io/badge/tests-375%20passed-brightgreen)](#-测试与质量)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [快速开始](#-快速开始) · [使用教程](#-使用教程) · [架构说明](#️-架构说明) · [内置数据集](#-内置数据集) · [FAQ](#-常见问题)
@@ -102,7 +102,7 @@ cd frontend && npm run build
 
 ## 📖 使用教程
 
-1. **添加模型**：进入「模型管理」→ 新增模型 → 填写 base_url / api_key / model_id → 点击「测试连通性」确认可用。可添加多个模型用于横向对比。
+1. **添加模型**：进入「模型管理」→ 新增模型 → 填写 base_url / api_key / model_id → 点击「测试连通性」确认可用。可添加多个模型用于横向对比。推荐配置：**温度 0.7**（网页开发等创意任务；客观题评测可降到 0.2-0.5）、**超时 300-600 秒**（思考型模型生成整页网页耗时数分钟）、**max_tokens ≥ 8192**（思考型模型的思考 token 也计入该配额，过小会导致"只思考不输出"）。表单中每个字段均有配置建议说明。
 2. **下载题库**：进入「题库中心」→ 数据集页签 → 选择数据集（如 GSM8K）→ 一键下载，进度实时展示；下载完成后在题目列表可筛选、打标签、批量导入导出。
 3. **创建评测任务**：进入「创建任务」→ 选择题库范围（数据集/分类/难度/数量）→ 勾选参与模型 → 配置并发/超时/重试（可从模板一键载入）→ 提交。
 4. **监控执行**：任务列表查看进度；进入任务详情可实时查看日志流（SSE）、用例状态、暂停/终止/断点续跑。
@@ -144,7 +144,7 @@ agentbench-local/
 │   │   │   └── settings_store.py   # 系统设置存取
 │   │   └── utils/            # 统一响应包装等
 │   ├── scripts/              # seed.py 种子数据 · bench.py 性能基准
-│   ├── tests/                # pytest 329 个测试
+│   ├── tests/                # pytest 375 个测试
 │   └── data/                 # SQLite 数据库与下载缓存（运行时生成，已 gitignore）
 ├── frontend/                 # React 前端（构建产物由后端托管）
 │   └── src/
@@ -225,7 +225,7 @@ agentbench-local/
 ## 🧪 测试与质量
 
 ```bash
-# 后端全量测试（357 个）
+# 后端全量测试（375 个）
 cd backend && .venv/Scripts/python -m pytest -q
 
 # 性能基准（独立临时库，不触碰真实数据）
@@ -240,6 +240,8 @@ cd backend && .venv/Scripts/python scripts/bench.py
 - **端口占用**：默认 8000 端口被占用时，修改 `start.bat` 中 `--port` 参数即可。
 - **题库下载失败**：多为网络受限，可配置代理或使用「批量导入」上传 JSONL 文件。
 - **模型连通失败**：错误信息已中文化分类（连接失败/认证失败/模型不存在/超时/限流），按提示检查 base_url、api_key、model_id 是否匹配。
+- **任务报 504 网关超时**：部分网关对"长时间无响应"的请求有硬性超时（如 60 秒）。平台对网页开发生成与裁判评分已自动启用**流式请求**（token 持续流动，不触发网关空闲超时）并自动下调超出模型上下文窗口的 max_tokens；若仍失败，多为模型本身响应过慢或网关不稳定，可更换模型/端点或调大模型配置中的超时。
+- **模型"响应 0 字符"**：思考型模型（GLM / Qwen 思考版）的思考 token 计入 max_tokens 配额，配额被思考耗尽时正文为空。平台已对网页开发自动放宽到 200000；其他任务请将模型配置的 max_tokens 调大到 8192 以上。
 - **数据备份**：所有数据在 `backend/data/` 目录（SQLite 单文件），直接复制即完成备份。
 
 ## 📄 License

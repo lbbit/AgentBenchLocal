@@ -268,7 +268,8 @@ def parse_judge_response(text: Optional[str]) -> Optional[dict]:
         if not candidate:
             continue
         try:
-            parsed = json.loads(candidate)
+            # strict=False：容忍字符串中的裸换行/控制字符（思考型模型长文本常见）
+            parsed = json.loads(candidate, strict=False)
         except ValueError:
             continue
         judge = _normalize_judge(parsed)
@@ -297,7 +298,9 @@ def judge_case(db: Session, case: CaseRun, question: Optional[Question], judge_c
     messages = build_judge_messages(question, case, steps)
     for attempt in range(1, JUDGE_MAX_ATTEMPTS + 1):
         try:
-            response = llm_client.chat(judge_cfg, messages)
+            # 流式 + 单次尝试用满预算：裁判模型（思考型）首内容前静默期长，
+            # 拆分预算会误超时；流式避免网关空闲超时 504
+            response = llm_client.chat(judge_cfg, messages, stream=True, max_attempts=1)
         except Exception as exc:  # noqa: BLE001 裁判调用失败不影响评分主流程
             logger.warning("裁判调用失败 case=%s attempt=%d: %s", case.id, attempt, exc)
             return None

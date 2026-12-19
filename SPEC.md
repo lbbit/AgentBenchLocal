@@ -239,7 +239,10 @@ id, dataset_key, status(pending/running/success/failed), progress REAL 0-1, tota
 - 网络失败不抛 500：记录 job failed + message。
 
 ### 6.2 llm_client
-- 基于 openai SDK（base_url/api_key 可覆盖），封装 chat(messages, tools=None, model_cfg) → {content, tool_calls, usage, raw}；超时/重试(指数退避,最多2次)/异常分类(TimeoutError/AuthError/RateLimitError/ConnectionError)。
+- 基于 openai SDK（base_url/api_key 可覆盖），封装 chat(messages, tools=None, model_cfg, stream=False, max_attempts=None) → {content, tool_calls, usage, raw}；超时/重试(指数退避,最多2次)/异常分类(TimeoutError/AuthError/RateLimitError/ConnectionError)。
+- 流式模式（stream=True）：逐块拼接 content/tool_calls 增量、末块聚合 usage（stream_options={"include_usage": true}，网关不支持时自动去掉重试）；token 持续流动可规避网关对"长时间无完整响应"的空闲超时（504），用于网页开发生成与裁判评分。
+- max_attempts：显式指定尝试次数（如 1 = 单次尝试用满全部超时预算），供流式长生成使用，避免预算拆分制造误超时。
+- 400 上下文超长自动降档：max_tokens + 输入超出模型上下文窗口时按 32768→8192→2048 逐级下调重试；504 错误信息附网关超时排查提示。
 - test_connectivity(cfg) → 发送 "ping" 最小请求。
 
 ### 6.3 tools（Agent 内置工具，OpenAI function calling 格式）
@@ -342,7 +345,11 @@ id, dataset_key, status(pending/running/success/failed), progress REAL 0-1, tota
 - web_dev 类题目：模型根据提示词生成可直接在浏览器打开的单文件 HTML 作品。
 - 流程（可配轮数，默认 2）：初稿生成 → 自审改进；每轮代码即时落盘
   `data/webdev_works/case_{id}.html`，前端轮询该文件即可实时观看开发过程演进。
-- 单请求超时下限 420s（整页生成耗时高于普通对话，取 max(模型 timeout, 时间预算, 420)）。
+- 生成调用：流式 + 单次尝试用满预算（max_attempts=1），单请求超时下限 900s
+  （取 max(模型 timeout, 时间预算, 900)）；max_tokens 固定 200000——思考型模型
+  （GLM/Qwen 思考版）的思考 token 计入 max_tokens 配额，过小会"只思考不输出"。
+- HTML 提取兜底：完整文档 → 围栏 → 多文档/未闭合兜底（思考型模型可能在一次
+  回复里反复重建页面且最后一段未闭合，按文档起点切分取最长段并补闭合标签）。
 - 留痕：step_logs 记录 thought/code/answer/system 步骤；成品 HTML 以文件保存（不入库）。
 - 异常语义与 agent_engine 一致：EngineError / TimeoutError / CaseCancelled。
 
@@ -350,7 +357,9 @@ id, dataset_key, status(pending/running/success/failed), progress REAL 0-1, tota
 - 固定五维 Rubric（webdev-rubric-v1）：视觉 25 + 功能 25 + 交互 20 + 代码质量 15 + 创意 15 = 100。
 - 维度分值写死、任何题目不得调权重——跨任务/跨模型分数可比性的基础。
 - 裁判必须逐维打分并给 evidence 证据，禁止只给总分；total 由系统加和。
-- 解析容错：严格 JSON → 剥围栏 → 配平候选段；维度分夹取到 [0, 满分]。
+- 裁判调用：流式 + 单次尝试用满预算（思考型模型首内容前静默期长）。
+- 解析容错：严格 JSON → 剥围栏 → 配平候选段；json.loads(strict=False) 容忍
+  字符串中的裸换行/控制字符；维度分夹取到 [0, 满分]。
 
 ### 11.3 web_dev 判分与调度
 - checker：客观门槛（成品存在 + ≥300 字符 + 含 <html>/</html>）→ is_correct；主观质量由裁判评分。

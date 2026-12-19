@@ -18,6 +18,7 @@
 """
 import logging
 import time
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from openai import (
@@ -25,6 +26,7 @@ from openai import (
     APIStatusError,
     APITimeoutError,
     AuthenticationError,
+    BadRequestError,
     OpenAI,
     RateLimitError,
 )
@@ -69,6 +71,17 @@ _ERROR_LABELS = {
 TEST_TIMEOUT_SECONDS = 30
 TEST_MAX_TOKENS = 64
 
+# 400 上下文超长的识别特征（不同网关措辞不一，取并集小写匹配）
+_CONTEXT_LENGTH_MARKERS = (
+    "maximum context length",
+    "context length",
+    "context_length",
+    "too many tokens",
+)
+
+# 上下文超长时 max_tokens 的逐级下调档位（整页 HTML ~1 万 token，32768 足够）
+_CONTEXT_SHRINK_CAPS = (32768, 8192, 2048)
+
 
 class LLMError(Exception):
     """统一 LLM 调用异常，携带分类，供调度器（后续阶段）决定是否重试。"""
@@ -108,6 +121,23 @@ def classify_exception(exc: Exception) -> str:
             return CATEGORY_NOT_FOUND
         return CATEGORY_API
     return CATEGORY_UNKNOWN
+
+
+def _error_detail(exc: Exception) -> str:
+    """异常 → 原始错误详情；504（网关超时）/400（上下文超长）追加排查提示。"""
+    detail = str(exc) or type(exc).__name__
+    if getattr(exc, "status_code", None) == 504:
+        detail += (
+            "；网关超时：上游未在限定时间内返回完整响应，"
+            "长文本生成请使用流式模式（stream=True）或更换响应更快的模型/端点"
+        )
+        return detail
+    text = detail.lower()
+    if getattr(exc, "status_code", None) == 400 and any(
+        marker in text for marker in _CONTEXT_LENGTH_MARKERS
+    ):
+        detail += "；模型上下文长度不足：请减小该模型配置的 max_tokens，或缩短输入内容"
+    return detail
 
 
 def plan_attempts(total_seconds: float, max_attempts: int = MAX_RETRIES + 1) -> tuple:
@@ -172,6 +202,113 @@ def _normalize_response(resp: Any) -> dict:
     }
 
 
+def _consume_stream(stream: Any) -> dict:
+    """消费流式响应：逐块拼接 content / tool_calls 增量，末块聚合 usage。
+
+    返回与非流式 _normalize_response 同构的 dict，调用方无感知差异。
+    流式无完整原始响应对象，raw 置 None（usage/finish_reason 已提取）。
+    """
+    content_parts: list = []
+    # index → {"id": str, "name": str, "arguments": [str, ...]}（arguments 分片拼接）
+    tool_acc: dict = {}
+    usage = None
+    finish_reason = None
+    for chunk in stream:
+        chunk_usage = getattr(chunk, "usage", None)
+        if chunk_usage is not None:
+            usage = chunk_usage
+        choices = getattr(chunk, "choices", None) or []
+        if not choices:
+            continue  # include_usage 的末块只有 usage，无 choices
+        choice = choices[0]
+        if getattr(choice, "finish_reason", None):
+            finish_reason = choice.finish_reason
+        delta = getattr(choice, "delta", None)
+        if delta is None:
+            continue
+        if delta.content:
+            content_parts.append(delta.content)
+        for tc in getattr(delta, "tool_calls", None) or []:
+            slot = tool_acc.setdefault(getattr(tc, "index", 0) or 0,
+                                       {"id": "", "name": "", "arguments": []})
+            if getattr(tc, "id", None):
+                slot["id"] = tc.id
+            fn = getattr(tc, "function", None)
+            if fn is not None:
+                if getattr(fn, "name", None):
+                    slot["name"] = fn.name
+                if getattr(fn, "arguments", None):
+                    slot["arguments"].append(fn.arguments)
+
+    tool_calls = None
+    if tool_acc:
+        tool_calls = [
+            {
+                "id": slot["id"] or f"call_{index}",
+                "type": "function",
+                "function": {"name": slot["name"], "arguments": "".join(slot["arguments"])},
+            }
+            for index, slot in sorted(tool_acc.items())
+        ]
+    return {
+        "content": "".join(content_parts) or None,
+        "tool_calls": tool_calls,
+        "usage": {
+            "prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
+            "completion_tokens": getattr(usage, "completion_tokens", 0) or 0,
+        },
+        "finish_reason": finish_reason,
+        "raw": None,
+    }
+
+
+def _shrink_for_context_length(kwargs: dict, exc: BadRequestError) -> bool:
+    """400 上下文超长时逐级下调 max_tokens 后重试；可下调返回 True。
+
+    模型配置的 max_tokens（如 256000）+ 输入 token 可能超出模型上下文窗口
+    （如 GLM 262144），网关返回 400。下调 max_tokens 重试即可恢复；
+    输入本身超长（max_tokens 已到底或未设置）时返回 False 走正常报错。
+    """
+    text = str(exc).lower()
+    if not any(marker in text for marker in _CONTEXT_LENGTH_MARKERS):
+        return False
+    current = kwargs.get("max_tokens")
+    for cap in _CONTEXT_SHRINK_CAPS:
+        if isinstance(current, int) and current > cap:
+            logger.warning("请求超出模型上下文长度，max_tokens %s → %s 后重试: %s",
+                           current, cap, str(exc)[:150])
+            kwargs["max_tokens"] = cap
+            return True
+    return False
+
+
+def _create_response(client: OpenAI, kwargs: dict) -> dict:
+    """发起单次请求并归一化：流式逐块拼接，非流式直接解析。
+
+    - 流式默认携带 stream_options={"include_usage": true} 以获取 token 统计，
+      个别网关不认识该参数（400）时去掉后重试；
+    - 400 上下文超长时自动下调 max_tokens 重试（见 _shrink_for_context_length）。
+    """
+    while True:
+        try:
+            if not kwargs.get("stream"):
+                resp = client.chat.completions.create(**kwargs)
+                return _normalize_response(resp)
+            stream = client.chat.completions.create(**kwargs)
+            return _consume_stream(stream)
+        except BadRequestError as exc:
+            if _shrink_for_context_length(kwargs, exc):
+                continue
+            if kwargs.get("stream") and kwargs.get("stream_options") is not None:
+                text = str(exc).lower()
+                if "stream_options" in text or "stream" in text:
+                    # 网关不支持 stream_options：去掉后重试（usage 将缺失，记 0）
+                    logger.info("网关不支持 stream_options，去掉该参数重试: %s", str(exc)[:120])
+                    kwargs.pop("stream_options")
+                    continue
+            raise
+
+
 def chat(
     model_cfg: Any,
     messages: list,
@@ -179,17 +316,28 @@ def chat(
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
     timeout: Optional[int] = None,
+    stream: bool = False,
+    max_attempts: Optional[int] = None,
 ) -> dict:
     """对话补全（含 function calling），失败按分类重试。
 
     参数为 None 时回退到 model_cfg 的对应配置；timeout 为总预算，
     内部按 plan_attempts 拆分为单次尝试超时（总等待 ≈ 该预算）。
+    max_attempts 显式指定尝试次数（如 1 = 单次尝试用满全部预算），
+    适合流式长生成：中途失败重试需整段重来，拆分预算反而制造误超时。
+    stream=True 时走流式：token 持续流动可避免网关对"长时间无响应"
+    的空闲超时（如 504），适合整页 HTML 等长文本生成；返回结构与
+    非流式完全一致（content/tool_calls/usage 已聚合）。
     抛出 LLMError（携带 category，message 为中文可读错误）。
     """
     client = _build_client(model_cfg)
     effective_timeout = timeout if timeout is not None else getattr(model_cfg, "timeout", None)
     effective_timeout = float(effective_timeout or DEFAULT_TIMEOUT_SECONDS)
-    attempts, per_attempt_timeout = plan_attempts(effective_timeout)
+    if max_attempts is not None:
+        attempts = max(1, int(max_attempts))
+        per_attempt_timeout = effective_timeout
+    else:
+        attempts, per_attempt_timeout = plan_attempts(effective_timeout)
     kwargs: dict = {
         "model": model_cfg.model_id,
         "messages": messages,
@@ -199,15 +347,17 @@ def chat(
     }
     if tools:
         kwargs["tools"] = tools
+    if stream:
+        kwargs["stream"] = True
+        kwargs["stream_options"] = {"include_usage": True}
 
     last_error: Optional[LLMError] = None
     for attempt in range(attempts):
         try:
-            resp = client.chat.completions.create(**kwargs)
-            return _normalize_response(resp)
+            return _create_response(client, kwargs)
         except Exception as exc:  # noqa: BLE001 统一分类后决定是否重试
             category = classify_exception(exc)
-            last_error = LLMError(category, humanize_error(category, str(exc) or type(exc).__name__))
+            last_error = LLMError(category, humanize_error(category, _error_detail(exc)))
             # 不可重试分类，或已达计划尝试次数 → 直接抛出
             if category not in RETRYABLE_CATEGORIES or attempt >= attempts - 1:
                 logger.error("LLM 调用失败(%s)，不再重试: %s", category, last_error)

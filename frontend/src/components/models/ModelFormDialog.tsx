@@ -77,8 +77,8 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
   const [modelId, setModelId] = useState("")
   const [concurrency, setConcurrency] = useState("2")
   const [timeoutSeconds, setTimeoutSeconds] = useState("180")
-  const [temperature, setTemperature] = useState(0.2)
-  const [maxTokens, setMaxTokens] = useState("2048")
+  const [temperature, setTemperature] = useState(0.7)
+  const [maxTokens, setMaxTokens] = useState("8192")
   const [enabled, setEnabled] = useState(true)
   const [errors, setErrors] = useState<FormErrors>({})
   const [saving, setSaving] = useState(false)
@@ -97,8 +97,8 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
     setModelId(model?.model_id ?? "")
     setConcurrency(String(model?.concurrency ?? 2))
     setTimeoutSeconds(String(model?.timeout ?? 180))
-    setTemperature(model?.temperature ?? 0.2)
-    setMaxTokens(String(model?.max_tokens ?? 2048))
+    setTemperature(model?.temperature ?? 0.7)
+    setMaxTokens(String(model?.max_tokens ?? 8192))
     setEnabled(model === null ? true : Boolean(model.enabled))
     setErrors({})
     setTestResult(null)
@@ -235,6 +235,9 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
               placeholder="https://api.example.com/v1"
             />
             <FieldError message={errors.baseUrl} />
+            <p className="text-xs text-muted-foreground">
+              OpenAI 兼容网关地址，通常以 /v1 结尾（vLLM / Ollama / 中转服务均可）。
+            </p>
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="model-api-key">API Key</Label>
@@ -279,6 +282,7 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
                 }}
               />
               <FieldError message={errors.concurrency} />
+              <p className="text-xs text-muted-foreground">该模型同时执行的用例数；网关有限流时建议 1-2。</p>
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="model-timeout">超时（秒）</Label>
@@ -294,6 +298,7 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
                 }}
               />
               <FieldError message={errors.timeout} />
+              <p className="text-xs text-muted-foreground">网页开发/思考型模型建议 300-600；普通对话 180 即可。</p>
             </div>
           </div>
           <div className="space-y-1.5">
@@ -314,6 +319,9 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
                 {temperature.toFixed(1)}
               </span>
             </div>
+            <p className="text-xs text-muted-foreground">
+              网页开发等创意任务推荐 0.7-1.0；追求输出稳定（客观题评测）可降到 0.2-0.5。
+            </p>
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="model-max-tokens">max_tokens</Label>
@@ -329,6 +337,10 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
               }}
             />
             <FieldError message={errors.maxTokens} />
+            <p className="text-xs text-muted-foreground">
+              单次回复最大 token 数。思考型模型（GLM / Qwen 思考版）的思考 token 也计入此配额，建议 ≥8192；
+              网页开发由引擎自动放宽，无需为此配大。
+            </p>
           </div>
           <div className="flex items-center justify-between rounded-md border p-3">
             <div className="space-y-0.5">
@@ -354,6 +366,13 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
               </div>
             ))}
         </div>
+        {/* 连通性测试的局限性说明：短请求正常 ≠ 长生成可用 */}
+        <p className="rounded-md border bg-muted/40 p-3 text-xs leading-relaxed text-muted-foreground">
+          <span className="font-medium text-foreground">提示：</span>
+          连通性测试只发送短请求验证配置是否正确；实际评测中的长文本生成还受网关超时策略、
+          模型思考耗时等影响。平台已对网页开发自动启用流式请求以规避网关空闲超时（504），
+          若任务仍失败请查看用例的系统日志定位原因。
+        </p>
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-between">
           <Button
             type="button"

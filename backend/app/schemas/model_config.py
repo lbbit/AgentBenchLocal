@@ -31,8 +31,12 @@ class ModelConfigCreate(BaseModel):
     enabled: bool = True
     concurrency: int = Field(default=2, ge=1, le=64)
     timeout: int = Field(default=180, ge=1, le=3600)
-    temperature: float = Field(default=0.2, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=2048, ge=1, le=1_000_000)
+    # 默认 0.7：平台核心负载是网页开发/Agent 等生成型任务，0.7 为通用均衡值；
+    # 追求稳定的客观题评测可按模型调低
+    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    # 默认 8192：思考型模型的思考 token 计入该配额，2048 会截断正常回复；
+    # 网页开发由引擎自动放宽（WEBDEV_MAX_COMPLETION_TOKENS），不依赖此值
+    max_tokens: int = Field(default=8192, ge=1, le=1_000_000)
     extra: Optional[dict] = None
 
 
