@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, Text
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
@@ -10,6 +10,8 @@ from ..database import Base
 
 class Score(Base):
     __tablename__ = "scores"
+    # 按模型聚合任务得分（趋势/排名）走覆盖索引（含 final_score 免回表）
+    __table_args__ = (Index("ix_scores_model_task", "model_config_id", "task_id", "final_score"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     # 一条用例一条打分记录

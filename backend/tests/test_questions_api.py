@@ -177,3 +177,121 @@ def test_stats(client):
     assert body["data"]["by_dataset"] == {"gsm8k": 1, "mbpp": 1}
     assert body["data"]["by_category"] == {"reasoning": 1, "code": 1}
     assert body["data"]["by_difficulty"] == {"easy": 1, "medium": 1}
+
+
+# ---------------------------------------------------------------------
+# 阶段6：自定义标签（多标签 OR 筛选 / 批量打标签 / 旧数据兼容）
+# ---------------------------------------------------------------------
+
+
+def test_list_filter_tags_or_semantics(client):
+    """?tags=a,b OR 语义：含任一标签即命中。"""
+    a = _create(client, content="题A", tags=["alpha"])
+    b = _create(client, content="题B", tags=["beta"])
+    _create(client, content="题C", tags=["gamma"])
+
+    body = client.get(f"{BASE}?tags=alpha,beta").json()
+    assert body["code"] == 0
+    ids = {item["id"] for item in body["data"]["items"]}
+    assert ids == {a["data"]["id"], b["data"]["id"]}
+    assert body["data"]["total"] == 2
+
+    # 单标签
+    body = client.get(f"{BASE}?tags=gamma").json()
+    assert body["data"]["total"] == 1
+
+    # 无匹配标签
+    body = client.get(f"{BASE}?tags=nope").json()
+    assert body["data"]["total"] == 0
+
+
+def test_list_filter_tags_combined_with_dataset(client):
+    """tags 与 dataset 过滤叠加（AND）。"""
+    a = _create(client, content="题A", dataset="gsm8k", tags=["alpha"])
+    _create(client, content="题B", dataset="mbpp", tags=["alpha"])
+    body = client.get(f"{BASE}?tags=alpha&dataset=mbpp").json()
+    assert body["data"]["total"] == 1
+    assert body["data"]["items"][0]["id"] != a["data"]["id"]
+
+
+def test_update_question_tags(client):
+    """PUT 更新 tags 字段（整体替换）。"""
+    created = _create(client, content="更新标签题", tags=["旧标签"])
+    qid = created["data"]["id"]
+    resp = client.put(f"{BASE}/{qid}", json={"tags": ["新标签1", "新标签2"]})
+    assert resp.json()["code"] == 0
+    detail = client.get(f"{BASE}/{qid}").json()
+    assert detail["data"]["tags"] == ["新标签1", "新标签2"]
+
+    # 清空标签
+    resp = client.put(f"{BASE}/{qid}", json={"tags": []})
+    assert client.get(f"{BASE}/{qid}").json()["data"]["tags"] == []
+
+
+def test_batch_tags_add_and_remove(client):
+    a = _create(client, content="批量题A", tags=["base"])
+    b = _create(client, content="批量题B", tags=[])
+    ids = [a["data"]["id"], b["data"]["id"]]
+
+    # add：合并去重
+    body = client.post(f"{BASE}/batch-tags", json={"ids": ids, "tags": ["x", "y"], "mode": "add"}).json()
+    assert body["code"] == 0
+    assert body["data"]["updated"] == 2
+    assert client.get(f"{BASE}/{ids[0]}").json()["data"]["tags"] == ["base", "x", "y"]
+
+    # 重复 add 相同标签：内容无变化不计入 updated
+    body = client.post(f"{BASE}/batch-tags", json={"ids": ids, "tags": ["x"], "mode": "add"}).json()
+    assert body["data"]["updated"] == 0
+
+    # remove：移除指定标签
+    body = client.post(f"{BASE}/batch-tags", json={"ids": ids, "tags": ["x", "不存在"], "mode": "remove"}).json()
+    assert body["code"] == 0
+    assert body["data"]["updated"] == 2
+    assert client.get(f"{BASE}/{ids[0]}").json()["data"]["tags"] == ["base", "y"]
+    assert client.get(f"{BASE}/{ids[1]}").json()["data"]["tags"] == ["y"]
+
+
+def test_batch_tags_validation(client):
+    created = _create(client, content="校验题", tags=[])
+    qid = created["data"]["id"]
+
+    # 非法 mode → 参数校验失败（统一响应契约）
+    body = client.post(f"{BASE}/batch-tags", json={"ids": [qid], "tags": ["x"], "mode": "merge"}).json()
+    assert body["code"] == 1
+
+    # 空 ids → 参数校验失败
+    body = client.post(f"{BASE}/batch-tags", json={"ids": [], "tags": ["x"], "mode": "add"}).json()
+    assert body["code"] == 1
+
+    # 不存在的 id：matched=0，updated=0
+    body = client.post(f"{BASE}/batch-tags", json={"ids": [99999], "tags": ["x"], "mode": "add"}).json()
+    assert body["code"] == 0
+    assert body["data"] == {"updated": 0, "matched": 0}
+
+
+def test_batch_tags_old_data_without_tags_column_value(client):
+    """旧数据兼容：tags 列为 NULL 的历史题目按 [] 处理，可正常打标签与筛选。"""
+    from app.database import SessionLocal
+    from app.models import Question
+    from app.services.dataset_hub import content_hash
+
+    db = SessionLocal()
+    try:
+        legacy = Question(dataset="custom", category="code", content="历史旧题", content_hash=content_hash("custom", "历史旧题"), tags=None)
+        db.add(legacy)
+        db.commit()
+        legacy_id = legacy.id
+    finally:
+        db.close()
+
+    # 详情返回 []（而非 null/报错）
+    detail = client.get(f"{BASE}/{legacy_id}").json()
+    assert detail["code"] == 0
+    assert detail["data"]["tags"] == []
+
+    # 打标签后可被 tags 筛选命中
+    body = client.post(f"{BASE}/batch-tags", json={"ids": [legacy_id], "tags": ["legacy"], "mode": "add"}).json()
+    assert body["data"]["updated"] == 1
+    body = client.get(f"{BASE}?tags=legacy").json()
+    assert body["data"]["total"] == 1
+    assert body["data"]["items"][0]["id"] == legacy_id

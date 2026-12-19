@@ -3,6 +3,7 @@ from .question import (
     QuestionCreate,
     QuestionUpdate,
     QuestionOut,
+    BatchTagsRequest,
     question_to_dict,
     parse_json_field,
 )
@@ -22,11 +23,13 @@ from .task import (
     step_to_dict,
 )
 from .score import ScoreRequest, ReviewRequest
+from .task_template import TaskTemplateCreate, task_template_to_dict
 
 __all__ = [
     "QuestionCreate",
     "QuestionUpdate",
     "QuestionOut",
+    "BatchTagsRequest",
     "question_to_dict",
     "parse_json_field",
     "DatasetInfo",
@@ -44,4 +47,6 @@ __all__ = [
     "step_to_dict",
     "ScoreRequest",
     "ReviewRequest",
+    "TaskTemplateCreate",
+    "task_template_to_dict",
 ]

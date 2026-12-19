@@ -6,6 +6,7 @@
 from .question import Question
 from .model_config import ModelConfig
 from .task import EvalTask
+from .task_template import TaskTemplate
 from .case_run import CaseRun
 from .step_log import StepLog
 from .score import Score
@@ -17,6 +18,7 @@ __all__ = [
     "Question",
     "ModelConfig",
     "EvalTask",
+    "TaskTemplate",
     "CaseRun",
     "StepLog",
     "Score",

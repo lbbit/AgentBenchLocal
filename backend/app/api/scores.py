@@ -14,6 +14,8 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import FileResponse
+from sqlalchemy import case as sql_case
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .. import config
@@ -22,7 +24,7 @@ from ..models import CaseRun, EvalTask, ModelConfig, Question, Score
 from ..schemas import ReviewRequest, ScoreRequest, parse_json_field
 from ..services import reporter, scorer
 from ..services.scheduler import CASE_DONE_STATUSES
-from ..utils.response import fail, ok, paginate
+from ..utils.response import fail, iso, ok, paginate
 
 router = APIRouter()
 scores_router = APIRouter()
@@ -160,6 +162,146 @@ def export_task_report(
     path.write_text(content, encoding="utf-8")
     # FileResponse 对非 ASCII 文件名自动使用 RFC 5987 filename*=utf-8''... 编码
     return FileResponse(path, media_type=media_type, filename=f"任务{task_id}评测报告.{suffix}")
+
+
+@reports_router.get("/trend")
+def score_trend(
+    model_id: int = Query(..., description="模型配置 id"),
+    limit: int = Query(default=10, ge=1, le=100, description="最多返回的任务数"),
+    db: Session = Depends(get_db),
+):
+    """模型历次已打分任务的得分走势（按任务创建时间升序，阶段6）。
+
+    data 元素固定字段：task_id / created_at / final / objective / judge_avg：
+    - final：该任务下该模型 final_score 均值（0-100，2 位小数）；
+    - objective：客观正确率×100（is_correct 三态，None 不计入分母）；
+    - judge_avg：裁判三维度分值总均分（0-10，1 位小数），缺裁判数据时为 null。
+    数值均取自 scores 表实际列（objective/judge 为 JSON 文本，聚合在 SQL 侧
+    用 json_extract 完成，仅回传每任务一行；SQLite 无 JSON1 时回退 Python 聚合）。
+    """
+    if db.get(ModelConfig, model_id) is None:
+        return fail(f"模型不存在: {model_id}")
+
+    # 1) 该模型有打分记录的任务：按创建时间倒序取最近 limit 个，再反转为升序
+    task_rows = (
+        db.query(Score.task_id, EvalTask.created_at)
+        .join(EvalTask, Score.task_id == EvalTask.id)
+        .filter(Score.model_config_id == model_id)
+        .group_by(Score.task_id)
+        .order_by(EvalTask.created_at.desc(), Score.task_id.desc())
+        .limit(limit)
+        .all()
+    )
+    if not task_rows:
+        return ok([])
+    task_ids = [row[0] for row in task_rows]
+    created_map = {row[0]: row[1] for row in task_rows}
+
+    # 2) 聚合该模型在这些任务下的打分行（每任务一行）
+    if _json1_available(db):
+        agg = _aggregate_scores_sql(db, model_id, task_ids)
+    else:
+        agg = _aggregate_scores_python(db, model_id, task_ids)
+
+    data = []
+    for task_id in reversed(task_ids):
+        item = agg.get(task_id) or {"finals": [], "correct": 0, "wrong": 0, "judge_values": []}
+        final = round(sum(item["finals"]) / len(item["finals"]), 2) if item["finals"] else None
+        objective_score = (
+            round(100 * item["correct"] / (item["correct"] + item["wrong"]), 2)
+            if (item["correct"] + item["wrong"]) else None
+        )
+        judge_avg = (
+            round(sum(item["judge_values"]) / len(item["judge_values"]), 1)
+            if item["judge_values"] else None
+        )
+        data.append({
+            "task_id": task_id,
+            "created_at": iso(created_map.get(task_id)),
+            "final": final,
+            "objective": objective_score,
+            "judge_avg": judge_avg,
+        })
+    return ok(data)
+
+
+_JSON1_AVAILABLE: Optional[bool] = None
+
+
+def _json1_available(db: Session) -> bool:
+    """探测 SQLite JSON1 函数可用性（旧版 SQLite 编译可能未启用；进程内缓存）。"""
+    global _JSON1_AVAILABLE
+    if _JSON1_AVAILABLE is None:
+        try:
+            db.execute(select(func.json_extract('{"a": 1}', "$.a"))).scalar()
+            _JSON1_AVAILABLE = True
+        except Exception:  # noqa: BLE001 探测失败一律走 Python 聚合回退
+            _JSON1_AVAILABLE = False
+    return _JSON1_AVAILABLE
+
+
+def _aggregate_scores_sql(db: Session, model_id: int, task_ids: List[int]) -> dict:
+    """SQL 侧聚合打分行（json_extract 提取 JSON 字段），返回 {task_id: 聚合结构}。"""
+    obj_correct = func.json_extract(Score.objective, "$.is_correct")
+    judge_c = func.json_extract(Score.judge, "$.completeness")
+    judge_r = func.json_extract(Score.judge, "$.reasoning")
+    judge_l = func.json_extract(Score.judge, "$.logic")
+    rows = (
+        db.query(
+            Score.task_id,
+            func.avg(Score.final_score),
+            func.sum(sql_case((obj_correct == 1, 1), else_=0)),
+            func.sum(sql_case((obj_correct == 0, 1), else_=0)),
+            func.sum(judge_c + judge_r + judge_l),
+            func.sum(sql_case(
+                (judge_c.isnot(None) & judge_r.isnot(None) & judge_l.isnot(None), 1), else_=0,
+            )),
+        )
+        .filter(Score.model_config_id == model_id, Score.task_id.in_(task_ids))
+        .group_by(Score.task_id)
+        .all()
+    )
+    agg: dict = {}
+    for task_id, avg_final, correct, wrong, judge_sum, judge_count in rows:
+        item = {"finals": [], "correct": 0, "wrong": 0, "judge_values": []}
+        if avg_final is not None:
+            item["finals"].append(float(avg_final))
+        item["correct"] = int(correct or 0)
+        item["wrong"] = int(wrong or 0)
+        judge_count = int(judge_count or 0)
+        if judge_count:
+            # 三维度总均分 = 维度值总和 / (3 × 有裁判数据的用例数)
+            item["judge_values"].append(float(judge_sum) / (3 * judge_count))
+        agg[task_id] = item
+    return agg
+
+
+def _aggregate_scores_python(db: Session, model_id: int, task_ids: List[int]) -> dict:
+    """Python 侧聚合（无 JSON1 的 SQLite 回退路径），语义与 SQL 版一致。"""
+    score_rows = (
+        db.query(Score.task_id, Score.final_score, Score.objective, Score.judge)
+        .filter(Score.model_config_id == model_id, Score.task_id.in_(task_ids))
+        .all()
+    )
+    agg: dict = {}
+    for task_id, final_score, objective_raw, judge_raw in score_rows:
+        item = agg.setdefault(task_id, {"finals": [], "correct": 0, "wrong": 0, "judge_values": []})
+        if final_score is not None:
+            item["finals"].append(float(final_score))
+        objective = parse_json_field(objective_raw, None)
+        if isinstance(objective, dict):
+            is_correct = objective.get("is_correct")
+            if is_correct in (1, True):
+                item["correct"] += 1
+            elif is_correct in (0, False):
+                item["wrong"] += 1
+        judge = parse_json_field(judge_raw, None)
+        if isinstance(judge, dict):
+            for dimension in ("completeness", "reasoning", "logic"):
+                value = judge.get(dimension)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    item["judge_values"].append(float(value))
+    return agg
 
 
 @reports_router.get("/compare")

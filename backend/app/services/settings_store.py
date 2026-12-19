@@ -1,9 +1,12 @@
 """系统设置存取（settings 表键值 + 默认值合并，SPEC 4.8）。
 
 SPEC 内置键：max_global_concurrency(默认8)、cpu_pause_threshold(90)、
-mem_pause_threshold(85)、default_judge_model_id、data_dir、poll_interval。
+mem_pause_threshold(85)、default_judge_model_id、poll_interval。
 值统一以 JSON 文本存储；读取时 json.loads，解析失败回退默认值。
 调度器每个调度周期重新读取，实现 PUT 后热生效。
+
+data_dir（阶段6）：只读字段，恒为后端数据目录绝对路径（config.DATA_DIR），
+不接受 PUT 更新（不在 DEFAULT_SETTINGS 中，更新会被拒绝）。
 """
 import json
 from typing import Any, Dict, List, Optional, Tuple
@@ -16,7 +19,6 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "cpu_pause_threshold": 90,
     "mem_pause_threshold": 85,
     "default_judge_model_id": None,
-    "data_dir": str(config.DATA_DIR),
     "poll_interval": 2,
 }
 
@@ -26,13 +28,15 @@ _SETTING_CONSTRAINTS = {
     "cpu_pause_threshold": ((int, float), 1, 100),
     "mem_pause_threshold": ((int, float), 1, 100),
     "default_judge_model_id": (int, None, None),
-    "data_dir": (str, None, None),
     "poll_interval": ((int, float), 0.05, 60),
 }
 
 
 def get_settings(db) -> Dict[str, Any]:
-    """全部设置：默认值 + DB 覆盖（解析失败的键回退默认值）。"""
+    """全部设置：默认值 + DB 覆盖（解析失败的键回退默认值）。
+
+    data_dir 为只读字段，恒取运行时 config.DATA_DIR（忽略库内遗留值）。
+    """
     merged = dict(DEFAULT_SETTINGS)
     for row in db.query(Setting).all():
         if row.key not in merged:
@@ -41,6 +45,7 @@ def get_settings(db) -> Dict[str, Any]:
             merged[row.key] = json.loads(row.value) if row.value is not None else None
         except (ValueError, TypeError):
             continue  # 解析失败保留默认值
+    merged["data_dir"] = str(config.DATA_DIR)
     return merged
 
 

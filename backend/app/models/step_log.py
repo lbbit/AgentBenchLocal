@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import DateTime, ForeignKey, Integer, Text
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
@@ -10,6 +10,8 @@ from ..database import Base
 
 class StepLog(Base):
     __tablename__ = "step_logs"
+    # 步骤日志按用例+类型统计（工具成功率）走复合索引
+    __table_args__ = (Index("ix_step_logs_case_type", "case_run_id", "type"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     case_run_id: Mapped[int] = mapped_column(Integer, ForeignKey("case_runs.id"), nullable=False, index=True)

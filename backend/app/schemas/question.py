@@ -48,6 +48,14 @@ class QuestionUpdate(BaseModel):
     tags: Optional[List[str]] = None
 
 
+class BatchTagsRequest(BaseModel):
+    """POST /api/questions/batch-tags 请求体（阶段6）。"""
+
+    ids: List[int] = Field(min_length=1, description="题目 id 列表")
+    tags: List[str] = Field(min_length=1, description="标签列表")
+    mode: str = Field(default="add", pattern="^(add|remove)$", description="add=合并去重 / remove=移除")
+
+
 class QuestionOut(BaseModel):
     """题目响应结构（GET 列表/详情）。"""
 

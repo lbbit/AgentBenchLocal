@@ -2,7 +2,7 @@
 import logging
 
 from fastapi import APIRouter, Depends
-from sqlalchemy import func
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -18,17 +18,27 @@ _RECENT_TASK_LIMIT = 8
 
 @router.get("/summary")
 def dashboard_summary(db: Session = Depends(get_db)):
-    """全局统计 + 模型排名（按平均 final_score）+ 最近任务。"""
-    models_count = db.query(func.count(ModelConfig.id)).scalar() or 0
-    questions_count = db.query(func.count(Question.id)).scalar() or 0
-    tasks_count = db.query(func.count(EvalTask.id)).scalar() or 0
-    running_tasks = (
-        db.query(func.count(EvalTask.id)).filter(EvalTask.status == "running").scalar() or 0
-    )
-    case_runs_count = db.query(func.count(CaseRun.id)).scalar() or 0
-    success_count = (
-        db.query(func.count(CaseRun.id)).filter(CaseRun.status == "success").scalar() or 0
-    )
+    """全局统计 + 模型排名（按平均 final_score）+ 最近任务。
+
+    6 个标量计数合并为 1 条查询（标量子查询），避免多表计数各发一条 SQL。
+    """
+    counts = db.execute(
+        select(
+            select(func.count()).select_from(ModelConfig).scalar_subquery(),
+            select(func.count()).select_from(Question).scalar_subquery(),
+            select(func.count()).select_from(EvalTask).scalar_subquery(),
+            select(func.count())
+            .select_from(EvalTask)
+            .where(EvalTask.status == "running")
+            .scalar_subquery(),
+            select(func.count()).select_from(CaseRun).scalar_subquery(),
+            select(func.count())
+            .select_from(CaseRun)
+            .where(CaseRun.status == "success")
+            .scalar_subquery(),
+        )
+    ).one()
+    models_count, questions_count, tasks_count, running_tasks, case_runs_count, success_count = counts
     success_rate = round(success_count / case_runs_count, 4) if case_runs_count else None
 
     return ok({

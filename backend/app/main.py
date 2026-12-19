@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from . import config
-from .api import cases, dashboard, datasets, models, questions, scores, settings, tasks
+from .api import cases, dashboard, datasets, models, questions, scores, settings, tasks, templates
 from .database import SessionLocal, engine, init_db
 from .utils.response import fail, ok
 
@@ -37,6 +37,7 @@ ROUTE_TABLE = [
     ("/api/tasks", scores.router),        # 阶段4：任务打分/报告（与 tasks 同前缀，路径不冲突）
     ("/api/scores", scores.scores_router),    # 阶段4：人工复核
     ("/api/reports", scores.reports_router),  # 阶段4：跨任务对比
+    ("/api/templates", templates.router),     # 阶段6：任务配置模板
 ]
 
 

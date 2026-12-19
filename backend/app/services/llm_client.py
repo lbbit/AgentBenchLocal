@@ -3,12 +3,18 @@
 - chat(model_cfg, messages, tools, temperature, max_tokens, timeout)：
   返回统一结构 {content, tool_calls, usage, finish_reason, raw}；
 - test_connectivity(model_cfg)：发送最小 "ping" 请求，返回 {ok, latency_ms, reply, error}；
-- 异常分类：timeout/auth/rate_limit/connection/api/unknown；
+- 异常分类：timeout/auth/rate_limit/not_found/connection/api/unknown；
+- 错误可读化（阶段6 R1）：LLMError.message 为中文可读描述（如
+  「连接失败: 目标地址不可达或服务未启动（原始错误）」），原始错误信息附在括号内；
 - 重试策略：仅对可重试分类（超时/限流/连接）做指数退避，最多重试 2 次
   （共 3 次尝试）；认证/参数错误快速失败，不重试。
 
-说明：openai SDK 自带重试在此关闭（max_retries=0），由本模块统一控制退避节奏，
-避免 SDK 内部重试与本层重试叠加导致超长等待。
+说明：
+- openai SDK 自带重试在此关闭（max_retries=0），由本模块统一控制退避节奏，
+  避免 SDK 内部重试与本层重试叠加导致超长等待；
+- 超时预算（阶段6 R2）：总等待时间 ≈ 用户配置的 timeout——按预算拆分单次
+  尝试超时并预留退避睡眠，预算不足以完成全部重试时自动削减尝试次数
+  （如 timeout=1s 时退化为单次 1s 尝试，约 1s 返回，而不是 3 次尝试 + 退避的 6s）。
 """
 import logging
 import time
@@ -29,6 +35,7 @@ logger = logging.getLogger("agentbench.llm")
 CATEGORY_TIMEOUT = "timeout"
 CATEGORY_AUTH = "auth"
 CATEGORY_RATE_LIMIT = "rate_limit"
+CATEGORY_NOT_FOUND = "not_found"
 CATEGORY_CONNECTION = "connection"
 CATEGORY_API = "api"
 CATEGORY_UNKNOWN = "unknown"
@@ -40,6 +47,21 @@ RETRYABLE_CATEGORIES = {CATEGORY_TIMEOUT, CATEGORY_RATE_LIMIT, CATEGORY_CONNECTI
 MAX_RETRIES = 2
 # 指数退避基数（秒）：第 1 次重试等 1s，第 2 次等 2s
 BACKOFF_BASE_SECONDS = 1.0
+# 单次尝试的最小超时（秒）：预算拆分后低于该值则削减重试次数
+MIN_ATTEMPT_TIMEOUT_SECONDS = 0.5
+# model_cfg 未配置 timeout 时的兜底默认超时（秒）
+DEFAULT_TIMEOUT_SECONDS = 180
+
+# 分类 → 中文可读错误前缀（原始错误信息附在括号内，阶段6 R1）
+_ERROR_LABELS = {
+    CATEGORY_TIMEOUT: "请求超时",
+    CATEGORY_CONNECTION: "连接失败: 目标地址不可达或服务未启动",
+    CATEGORY_AUTH: "认证失败: API Key 无效或未授权",
+    CATEGORY_NOT_FOUND: "模型不存在: 请检查 model_id 与 base_url 是否匹配",
+    CATEGORY_RATE_LIMIT: "请求过于频繁（触发限流）",
+    CATEGORY_API: "模型服务返回错误",
+    CATEGORY_UNKNOWN: "LLM 调用失败",
+}
 
 # 连通性测试专用：最小请求参数
 # max_tokens 取 64：测试网关的推理型模型（如 qwen3.8-flash）会先输出思考 token，
@@ -60,6 +82,16 @@ class LLMError(Exception):
         return f"[{self.category}] {self.message}"
 
 
+def humanize_error(category: str, detail: Optional[str]) -> str:
+    """分类 + 原始错误信息 → 中文可读错误（阶段6 R1）。
+
+    原始信息保留在括号内，便于排查；detail 为空时只返回可读前缀。
+    """
+    label = _ERROR_LABELS.get(category, _ERROR_LABELS[CATEGORY_UNKNOWN])
+    detail = (detail or "").strip()
+    return f"{label}（{detail}）" if detail else label
+
+
 def classify_exception(exc: Exception) -> str:
     """把 openai SDK 异常映射为分类常量。"""
     if isinstance(exc, APITimeoutError):
@@ -71,8 +103,29 @@ def classify_exception(exc: Exception) -> str:
     if isinstance(exc, APIConnectionError):
         return CATEGORY_CONNECTION
     if isinstance(exc, APIStatusError):
+        # 404：模型不存在 / 路径错误，单独分类便于用户自查配置
+        if getattr(exc, "status_code", None) == 404:
+            return CATEGORY_NOT_FOUND
         return CATEGORY_API
     return CATEGORY_UNKNOWN
+
+
+def plan_attempts(total_seconds: float, max_attempts: int = MAX_RETRIES + 1) -> tuple:
+    """按总超时预算拆分重试计划 → (尝试次数, 单次尝试超时秒)。
+
+    总等待 ≈ total_seconds：预留全部退避睡眠后把剩余预算均摊到各次尝试；
+    预算不足以完成全部尝试的退避时逐级削减尝试次数（极端小预算退化为
+    单次尝试），保证用户配 1s 就在 ~1-2s 内返回（阶段6 R2）。
+    """
+    attempts = max(1, int(max_attempts))
+    while attempts > 1:
+        planned_backoff = sum(BACKOFF_BASE_SECONDS * (2 ** i) for i in range(attempts - 1))
+        per_attempt = (total_seconds - planned_backoff) / attempts
+        if per_attempt >= MIN_ATTEMPT_TIMEOUT_SECONDS:
+            return attempts, per_attempt
+        attempts -= 1
+    # 单次尝试：预算全部给这一次（预算非法时兜底为最小尝试超时）
+    return 1, total_seconds if total_seconds > 0 else MIN_ATTEMPT_TIMEOUT_SECONDS
 
 
 def _build_client(model_cfg: Any) -> OpenAI:
@@ -80,7 +133,7 @@ def _build_client(model_cfg: Any) -> OpenAI:
 
     model_cfg 只要求具备 base_url/api_key/timeout 属性（ORM 对象或等价结构均可）。
     """
-    timeout = getattr(model_cfg, "timeout", None) or 180
+    timeout = getattr(model_cfg, "timeout", None) or DEFAULT_TIMEOUT_SECONDS
     return OpenAI(
         base_url=getattr(model_cfg, "base_url", None),
         api_key=getattr(model_cfg, "api_key", None) or "EMPTY",
@@ -129,40 +182,44 @@ def chat(
 ) -> dict:
     """对话补全（含 function calling），失败按分类重试。
 
-    参数为 None 时回退到 model_cfg 的对应配置。
-    抛出 LLMError（携带 category）。
+    参数为 None 时回退到 model_cfg 的对应配置；timeout 为总预算，
+    内部按 plan_attempts 拆分为单次尝试超时（总等待 ≈ 该预算）。
+    抛出 LLMError（携带 category，message 为中文可读错误）。
     """
     client = _build_client(model_cfg)
+    effective_timeout = timeout if timeout is not None else getattr(model_cfg, "timeout", None)
+    effective_timeout = float(effective_timeout or DEFAULT_TIMEOUT_SECONDS)
+    attempts, per_attempt_timeout = plan_attempts(effective_timeout)
     kwargs: dict = {
         "model": model_cfg.model_id,
         "messages": messages,
         "temperature": model_cfg.temperature if temperature is None else temperature,
         "max_tokens": model_cfg.max_tokens if max_tokens is None else max_tokens,
-        "timeout": model_cfg.timeout if timeout is None else timeout,
+        "timeout": per_attempt_timeout,
     }
     if tools:
         kwargs["tools"] = tools
 
     last_error: Optional[LLMError] = None
-    for attempt in range(MAX_RETRIES + 1):
+    for attempt in range(attempts):
         try:
             resp = client.chat.completions.create(**kwargs)
             return _normalize_response(resp)
         except Exception as exc:  # noqa: BLE001 统一分类后决定是否重试
             category = classify_exception(exc)
-            last_error = LLMError(category, str(exc) or type(exc).__name__)
-            # 不可重试分类，或已达最大重试次数 → 直接抛出
-            if category not in RETRYABLE_CATEGORIES or attempt >= MAX_RETRIES:
+            last_error = LLMError(category, humanize_error(category, str(exc) or type(exc).__name__))
+            # 不可重试分类，或已达计划尝试次数 → 直接抛出
+            if category not in RETRYABLE_CATEGORIES or attempt >= attempts - 1:
                 logger.error("LLM 调用失败(%s)，不再重试: %s", category, last_error)
                 raise last_error from exc
             wait_seconds = BACKOFF_BASE_SECONDS * (2 ** attempt)
             logger.warning(
                 "LLM 调用失败(%s)，%.1fs 后重试(%d/%d): %s",
-                category, wait_seconds, attempt + 1, MAX_RETRIES, last_error,
+                category, wait_seconds, attempt + 1, attempts - 1, last_error,
             )
             time.sleep(wait_seconds)
     # 循环正常结束不可能到达（最后一次必 raise），防御性抛出
-    raise last_error or LLMError(CATEGORY_UNKNOWN, "LLM 调用失败")
+    raise last_error or LLMError(CATEGORY_UNKNOWN, humanize_error(CATEGORY_UNKNOWN, "LLM 调用失败"))
 
 
 def test_connectivity(model_cfg: Any) -> dict:

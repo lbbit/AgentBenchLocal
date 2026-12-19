@@ -11,13 +11,13 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from .. import config
 from ..database import get_db
 from ..models import Question
-from ..schemas import QuestionCreate, QuestionUpdate, question_to_dict
+from ..schemas import BatchTagsRequest, QuestionCreate, QuestionUpdate, parse_json_field, question_to_dict
 from ..services.dataset_hub import content_hash, save_drafts
 from ..utils.response import fail, ok, paginate
 
@@ -44,7 +44,7 @@ def _pick(item: dict, keys: List[str]) -> Optional[str]:
     return None
 
 
-def _apply_filters(query, dataset, category, difficulty, search, tag):
+def _apply_filters(query, dataset, category, difficulty, search, tag, tags=None):
     """题库列表通用过滤条件。"""
     if dataset:
         query = query.filter(Question.dataset == dataset)
@@ -58,7 +58,22 @@ def _apply_filters(query, dataset, category, difficulty, search, tag):
     if tag:
         # tags 为 JSON 数组文本，按带引号的完整匹配过滤
         query = query.filter(Question.tags.like(f'%"{tag}"%'))
+    if tags:
+        # 多标签 OR 语义：含任一标签即命中（阶段6）
+        ors = [Question.tags.like(f'%"{t}"%') for t in tags]
+        if ors:
+            query = query.filter(or_(*ors))
     return query
+
+
+def _parse_tags_param(raw: Optional[str]) -> List[str]:
+    """"a,b,c" → ["a","b","c"]（去空白、去空片段、去重保序）。"""
+    seen: List[str] = []
+    for piece in (raw or "").split(","):
+        piece = piece.strip()
+        if piece and piece not in seen:
+            seen.append(piece)
+    return seen
 
 
 # ---------------------------------------------------------------------
@@ -73,12 +88,17 @@ def list_questions(
     difficulty: Optional[str] = None,
     search: Optional[str] = None,
     tag: Optional[str] = None,
+    tags: Optional[str] = None,
     page: int = Query(default=config.DEFAULT_PAGE, ge=1),
     page_size: int = Query(default=config.DEFAULT_PAGE_SIZE, ge=1, le=config.MAX_PAGE_SIZE),
     db: Session = Depends(get_db),
 ):
-    """分页题目列表，支持 dataset/category/difficulty/search/tag 过滤。"""
-    query = _apply_filters(db.query(Question), dataset, category, difficulty, search, tag)
+    """分页题目列表，支持 dataset/category/difficulty/search/tag/tags 过滤。
+
+    tags 为逗号分隔多标签（如 ?tags=a,b），OR 语义：含任一标签即命中。
+    """
+    tag_list = _parse_tags_param(tags)
+    query = _apply_filters(db.query(Question), dataset, category, difficulty, search, tag, tag_list)
     total = query.count()
     items = (
         query.order_by(Question.id.desc())
@@ -216,6 +236,36 @@ def batch_import_questions(
         db, dataset, category, drafts, source=f"batch-import:{file.filename}",
     )
     return ok({"imported": imported, "skipped": parse_skipped + dup_skipped})
+
+
+@router.post("/batch-tags")
+def batch_tags(payload: BatchTagsRequest, db: Session = Depends(get_db)):
+    """批量打标签（阶段6）：mode=add 合并去重 / remove 移除，返回实际更新数量。
+
+    不存在的 id 自动忽略；标签内容未变化的题目不计入 updated。
+    """
+    tag_list = _parse_tags_param(",".join(payload.tags))
+    if not tag_list:
+        return fail("tags 不能为空（或全为空白）")
+    questions = db.query(Question).filter(Question.id.in_(payload.ids)).all()
+    updated = 0
+    for question in questions:
+        current = parse_json_field(question.tags, [])
+        if not isinstance(current, list):
+            current = []
+        if payload.mode == "add":
+            new_tags = list(current)
+            for item in tag_list:
+                if item not in new_tags:
+                    new_tags.append(item)
+        else:
+            new_tags = [item for item in current if item not in tag_list]
+        if new_tags != current:
+            question.tags = json.dumps(new_tags, ensure_ascii=False)
+            updated += 1
+    if updated:
+        db.commit()
+    return ok({"updated": updated, "matched": len(questions)})
 
 
 # ---------------------------------------------------------------------

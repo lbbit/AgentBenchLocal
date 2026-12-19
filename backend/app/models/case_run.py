@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import DateTime, ForeignKey, Integer, Text
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ..database import Base
@@ -10,6 +10,8 @@ from ..database import Base
 
 class CaseRun(Base):
     __tablename__ = "case_runs"
+    # 任务维度按状态筛选的高频查询（调度/打分/取消）走复合索引
+    __table_args__ = (Index("ix_case_runs_task_status", "task_id", "status"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     task_id: Mapped[int] = mapped_column(Integer, ForeignKey("eval_tasks.id"), nullable=False, index=True)
