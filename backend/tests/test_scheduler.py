@@ -705,3 +705,51 @@ def test_recount_task_progress():
         assert task.failed_cases == 2  # failed+timeout
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------
+# AI 故障自愈预算（防止「失败→自愈→失败」死循环）
+# ---------------------------------------------------------------------
+
+
+def _make_failed_case(db, attempt, max_retries=1):
+    """创建带自愈设置的任务 + 指定 attempt 的失败用例。"""
+    question = make_question(db, "自愈题")
+    model = make_model(db, "自愈模型")
+    task = make_task(db, model, [question.id], status="completed", max_retries=max_retries)
+    case = CaseRun(task_id=task.id, question_id=question.id, model_config_id=model.id,
+                   status="failed", attempt=attempt, error="[api] 模型服务返回错误")
+    db.add(case)
+    # 自愈开关默认开启，还需主控模型 id
+    db.merge(Setting(key="master_model_id", value=json.dumps(model.id)))
+    db.commit()
+    return task, case
+
+
+def test_self_heal_respects_attempt_budget(sched):
+    """attempt 已超预算（> max_retries）的失败用例不再被自愈重置。"""
+    db = SessionLocal()
+    try:
+        task, case = _make_failed_case(db, attempt=2, max_retries=1)
+        sched._maybe_self_heal(db, task)
+        db.refresh(case)
+        assert case.status == "failed"  # 预算耗尽，保持失败终态
+    finally:
+        db.close()
+
+
+def test_self_heal_resets_and_increments_attempt(sched):
+    """预算内（attempt <= max_retries）的失败用例被自愈重置且 attempt+1。"""
+    db = SessionLocal()
+    try:
+        task, case = _make_failed_case(db, attempt=1, max_retries=1)
+        sched._maybe_self_heal(db, task)
+        db.refresh(case)
+        assert case.status == "pending"
+        assert case.attempt == 2  # 递增后预算耗尽，下次完成不再自愈
+        # 再次自愈：无预算可重置
+        sched._maybe_self_heal(db, task)
+        db.refresh(case)
+        assert case.status == "pending"  # 未被再次改动
+    finally:
+        db.close()

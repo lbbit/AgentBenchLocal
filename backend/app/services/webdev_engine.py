@@ -1,0 +1,265 @@
+"""前端开发引擎（webdev_engine.py）。
+
+web_dev 类题目：模型根据提示词生成可直接在浏览器打开的单文件 HTML 网页作品。
+
+执行流程（可配轮数，默认 2 轮）：
+1. 初稿生成：system（前端开发专家）+ user（题目提示词 + 输出要求）→ 提取 HTML；
+2. 自审改进：把当前版本交回模型，对照题目要求逐项检查并输出改进后的完整 HTML；
+3. 每轮代码即时落盘（data/webdev_works/case_{id}.html），前端竞技场轮询该文件
+   即可实时观看"开发过程"（页面逐步演进），完成后即为成品预览。
+
+留痕：step_logs 记录 thought/code/system 步骤；usage 累计 token；成品 HTML 以
+文件形式保存（不入库，works API 按需读取）。异常语义与 agent_engine.run_case
+一致：EngineError / TimeoutError / CaseCancelled。
+"""
+import json
+import logging
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+from .. import config
+from . import llm_client
+from .agent_engine import CaseCancelled, CaseResult, EngineError
+
+logger = logging.getLogger("agentbench.webdev_engine")
+
+# 单轮响应里 HTML 提取的正则（优先 DOCTYPE，其次 <html>）
+_DOCTYPE_RE = re.compile(r"<!DOCTYPE\s+html.*?</html>", re.IGNORECASE | re.DOTALL)
+_HTML_RE = re.compile(r"<html.*?</html>", re.IGNORECASE | re.DOTALL)
+# markdown 代码围栏剥离
+_FENCE_RE = re.compile(r"```(?:html)?\s*(.*?)```", re.IGNORECASE | re.DOTALL)
+
+# 步骤日志里代码预览长度（完整代码以文件为准，避免日志膨胀）
+_CODE_PREVIEW_CHARS = 600
+
+SYSTEM_PROMPT = (
+    "你是一位资深前端开发专家，擅长用单个 HTML 文件实现高质量、可交互的网页作品。"
+    "你的输出将直接在浏览器中打开展示，请追求：视觉美观（布局/配色/排版/动效）、"
+    "功能完整（题目要求的每一点都要实现且可运行）、交互流畅、代码自包含。"
+    "只输出一个完整的 HTML 文件（以 <!DOCTYPE html> 开头），不要解释，"
+    "不要使用 Markdown 代码块以外的任何说明文字。"
+)
+
+REVIEW_PROMPT_TEMPLATE = """以下是当前版本的网页代码：
+
+```html
+{html}
+```
+
+请对照题目要求逐项检查：功能是否全部实现且可运行、视觉是否美观、交互是否流畅、
+有无明显 bug（如 JS 报错、布局错位、事件失效）。输出改进后的【完整】HTML 文件
+（不是差异，不是片段），以 <!DOCTYPE html> 开头。若当前版本已足够好，也请输出
+完整文件（可做细节打磨）。"""
+
+
+def work_html_path(case_run_id: int) -> Path:
+    """用例成品 HTML 落盘路径。"""
+    return config.WEBDEV_WORKS_DIR / f"case_{case_run_id}.html"
+
+
+def read_work_html(case_run_id: int) -> Optional[str]:
+    """读取用例当前成品 HTML（无文件返回 None）。"""
+    path = work_html_path(case_run_id)
+    if not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def extract_html(text: str) -> Optional[str]:
+    """从模型响应提取完整 HTML：DOCTYPE 优先 → <html> 包裹 → 围栏内全文。"""
+    if not text:
+        return None
+    match = _DOCTYPE_RE.search(text)
+    if match:
+        return match.group(0).strip()
+    match = _HTML_RE.search(text)
+    if match:
+        return match.group(0).strip()
+    # 兜底：剥围栏后若整体像 HTML（含 <body 或 <div 等）则直接采用
+    for fence in _FENCE_RE.finditer(text):
+        body = fence.group(1).strip()
+        if "<html" in body.lower() or "<body" in body.lower():
+            return body
+    return None
+
+
+@dataclass
+class WebDevConfig:
+    """前端开发用例配置（agent_config / 题目 metadata 可覆盖）。"""
+    max_rounds: int = 2                 # 总轮数（含初稿；≥1）
+    time_budget_seconds: int = 600      # 时间预算
+    temperature: Optional[float] = None # 推理参数透传
+
+
+def _normalize_config(agent_config, question) -> WebDevConfig:
+    raw: Dict = {}
+    if isinstance(agent_config, dict):
+        raw.update(agent_config)
+    metadata = {}
+    try:
+        metadata = json.loads(getattr(question, "metadata_json", None) or "{}")
+    except (ValueError, TypeError):
+        pass
+    for key in ("max_rounds", "time_budget_seconds", "temperature"):
+        if metadata.get(key) is not None:
+            raw[key] = metadata[key]
+    try:
+        max_rounds = max(1, min(4, int(raw.get("max_rounds", 2))))
+    except (TypeError, ValueError):
+        max_rounds = 2
+    try:
+        time_budget = max(60, int(raw.get("time_budget_seconds", 600)))
+    except (TypeError, ValueError):
+        time_budget = 600
+    temperature = raw.get("temperature")
+    return WebDevConfig(
+        max_rounds=max_rounds,
+        time_budget_seconds=time_budget,
+        temperature=float(temperature) if isinstance(temperature, (int, float)) else None,
+    )
+
+
+# 前端生成单请求超时下限（秒）：整页 HTML 生成耗时显著高于普通对话，
+# 模型配置的 timeout（常为 180s）不够用，取两者较大值
+WEBDEV_MIN_REQUEST_TIMEOUT = 420
+
+
+def _chat(model_cfg, messages: List[dict], cfg: WebDevConfig, usage: Dict[str, int]) -> tuple:
+    """单轮 LLM 调用：返回 (response, duration_ms)，累计 usage。"""
+    started = time.monotonic()
+    model_timeout = getattr(model_cfg, "timeout", None) or 0
+    request_timeout = max(model_timeout, cfg.time_budget_seconds, WEBDEV_MIN_REQUEST_TIMEOUT)
+    try:
+        response = llm_client.chat(model_cfg, messages, temperature=cfg.temperature,
+                                   timeout=request_timeout)
+    except llm_client.LLMError as exc:
+        # 与 agent_engine 相同的异常映射（网络/认证/限流 → EngineError 子类）
+        from .agent_engine import (
+            LLMAPIError,
+            LLMAuthError,
+            LLMConnectionError,
+            LLMRateLimitError,
+        )
+        mapping = {
+            "timeout": LLMConnectionError,
+            "connection": LLMConnectionError,
+            "auth": LLMAuthError,
+            "rate_limit": LLMRateLimitError,
+        }
+        raise mapping.get(exc.category, LLMAPIError)(str(exc)) from exc
+    resp_usage = response.get("usage") or {}
+    usage["prompt_tokens"] += int(resp_usage.get("prompt_tokens") or 0)
+    usage["completion_tokens"] += int(resp_usage.get("completion_tokens") or 0)
+    return response, int((time.monotonic() - started) * 1000)
+
+
+def _record(steps: List[dict], step_logger, **fields) -> None:
+    """步骤留痕：追加到缓冲并通知回调。"""
+    step = {"type": "system", "content": "", **fields}
+    steps.append(step)
+    if step_logger is not None:
+        try:
+            step_logger(step)
+        except Exception:  # noqa: BLE001 留痕失败不影响执行
+            logger.debug("step_logger 回调异常", exc_info=True)
+
+
+def run_webdev_case(question, model_cfg, agent_config, case_run_id: int,
+                    step_logger: Optional[Callable[[dict], None]] = None,
+                    cancel_check: Optional[Callable[[], bool]] = None) -> CaseResult:
+    """执行单个前端开发用例：生成 → 自审 → 落盘成品。"""
+    cfg = _normalize_config(agent_config, question)
+    prompt = (getattr(question, "content", None) or "").strip()
+    if not prompt:
+        raise EngineError("题目提示词为空，无法生成网页")
+
+    # 重跑幂等：清掉旧成品
+    artifact = work_html_path(case_run_id)
+    if artifact.exists():
+        try:
+            artifact.unlink()
+        except OSError:
+            logger.warning("旧成品删除失败 case=%s", case_run_id)
+
+    steps: List[dict] = []
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    deadline = time.monotonic() + cfg.time_budget_seconds
+
+    messages: List[dict] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": (
+            f"## 网页作品要求\n{prompt}\n\n"
+            "请输出完整的单文件 HTML（<!DOCTYPE html> 开头），页面可直接在浏览器打开，"
+            "实现题目要求的全部功能点。"
+        )},
+    ]
+
+    html: Optional[str] = None
+    for round_no in range(1, cfg.max_rounds + 1):
+        if cancel_check is not None and cancel_check():
+            raise CaseCancelled("用例已取消")
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"前端开发超出时间预算 {cfg.time_budget_seconds}s")
+
+        response, duration_ms = _chat(model_cfg, messages, cfg, usage)
+        content = (response.get("content") or "").strip()
+        tokens = int((response.get("usage") or {}).get("completion_tokens") or 0)
+
+        extracted = extract_html(content)
+        if extracted is None:
+            # 首轮拿不到 HTML 直接失败；改进轮拿不到则沿用上一版
+            if html is None:
+                raise EngineError(f"第 {round_no} 轮模型未返回有效 HTML（响应 {len(content)} 字符）")
+            _record(steps, step_logger, type="system",
+                    content=f"第 {round_no} 轮未返回有效 HTML，沿用上一版",
+                    duration_ms=duration_ms)
+            messages.append({"role": "assistant", "content": content[:4000]})
+            continue
+
+        thought = content[:_CODE_PREVIEW_CHARS]
+        _record(steps, step_logger, type="thought",
+                content=f"第 {round_no} 轮生成：{thought}…",
+                duration_ms=duration_ms, tokens=tokens,
+                round=round_no)
+
+        html = extracted
+        # 每轮即时落盘：竞技场轮询该文件即可看到开发过程
+        try:
+            artifact.write_text(html, encoding="utf-8")
+        except OSError as exc:
+            raise EngineError(f"成品写入失败: {exc}") from exc
+
+        _record(steps, step_logger, type="code",
+                content=f"第 {round_no} 轮 HTML 已生成（{len(html)} 字符），预览：{html[:_CODE_PREVIEW_CHARS]}…",
+                round=round_no, chars=len(html),
+                artifact=str(artifact.name))
+        messages.append({"role": "assistant", "content": content})
+
+        if round_no < cfg.max_rounds:
+            if cancel_check is not None and cancel_check():
+                raise CaseCancelled("用例已取消")
+            if time.monotonic() > deadline:
+                break
+            messages.append({"role": "user", "content": REVIEW_PROMPT_TEMPLATE.format(
+                html=html[:60000])})
+
+    final_answer = (
+        f"网页作品已生成：{len(html or '')} 字符，{cfg.max_rounds} 轮生成/自审，"
+        f"成品见 case_{case_run_id}.html"
+    )
+    _record(steps, step_logger, type="answer", content=final_answer)
+
+    return CaseResult(
+        final_answer=final_answer,
+        transcript=[],  # 留痕以 step_logs + 成品文件为准，不重复存消息数组
+        usage=usage,
+        tool_call_count=0,
+        steps=steps,
+        error=None,
+    )

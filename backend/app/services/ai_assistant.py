@@ -378,11 +378,14 @@ def _tool_retry_failed_cases(db, args: dict) -> dict:
     task = db.get(EvalTask, int(task_id)) if task_id is not None else None
     if task is None:
         return {"ok": False, "error": f"任务不存在: {task_id}"}
+    # 重置时递增 attempt：配合 _maybe_self_heal 的预算判断，
+    # 保证每个用例最多获得一轮自愈重试，避免「失败→自愈→失败」死循环
     reset = (
         db.query(CaseRun)
         .filter(CaseRun.task_id == task.id, CaseRun.status.in_(("failed", "timeout")))
         .update({"status": "pending", "error": None, "error_class": "none",
-                 "finished_at": None, "started_at": None}, synchronize_session=False)
+                 "finished_at": None, "started_at": None,
+                 "attempt": CaseRun.attempt + 1}, synchronize_session=False)
     )
     if reset:
         task.status = "running"

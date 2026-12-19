@@ -66,10 +66,32 @@ def check(question, final_answer, sandbox_timeout=CHECKER_SANDBOX_TIMEOUT, conte
         if category == "web_agent":
             from . import web_checker
             return web_checker.check_web_agent(question, answer, context)
+        if category == "web_dev":
+            return _check_webdev(answer, context)
         return {"is_correct": None, "detail": f"未知题目类别，无法判分: {category}"}
     except Exception as exc:  # noqa: BLE001 判分器承诺不抛异常
         logger.exception("判分内部异常")
         return {"is_correct": None, "detail": f"判分内部异常: {exc}"}
+
+
+def _check_webdev(answer: str, context) -> dict:
+    """web_dev 客观门槛判分：成品 HTML 存在且结构完整（主观质量由裁判评分）。
+
+    - 成品文件存在、≥300 字符、含 <html 与 </html> → is_correct=1；
+    - 文件缺失/过小/结构残缺 → is_correct=0（生成失败或空壳页）。
+    """
+    from . import webdev_engine
+
+    case_run_id = (context or {}).get("case_run_id")
+    if case_run_id is None:
+        return {"is_correct": None, "detail": "缺少 case_run_id，无法定位成品文件"}
+    html = webdev_engine.read_work_html(int(case_run_id))
+    if html is None:
+        return {"is_correct": 0, "detail": "成品 HTML 文件不存在（生成失败）"}
+    lowered = html.lower()
+    if len(html) < 300 or "<html" not in lowered or "</html>" not in lowered:
+        return {"is_correct": 0, "detail": f"成品 HTML 结构不完整（{len(html)} 字符）"}
+    return {"is_correct": 1, "detail": f"成品 HTML 有效（{len(html)} 字符），质量由裁判评分"}
 
 
 # ---------------------------------------------------------------------

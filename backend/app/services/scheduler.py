@@ -326,6 +326,16 @@ class Scheduler:
                     step_logger=step_buffer.append,
                     cancel_check=lambda: self._is_cancel_requested(case_id),
                 )
+            elif (getattr(question, "category", "") or "") == "web_dev":
+                # 前端开发任务：生成单文件 HTML 作品（生成→自审→落盘）
+                from . import webdev_engine
+
+                result = webdev_engine.run_webdev_case(
+                    question, model, agent_config,
+                    case_run_id=case.id,
+                    step_logger=step_buffer.append,
+                    cancel_check=lambda: self._is_cancel_requested(case_id),
+                )
             else:
                 result = agent_engine.run_case(
                     question, model, agent_config,
@@ -554,9 +564,13 @@ class Scheduler:
         判定；分析结论以 system 步骤写入各用例留痕；任何异常都不影响任务完成。
         """
         try:
+            # 只统计仍有自愈预算的失败用例（attempt <= max_retries）：
+            # 自愈重置会递增 attempt，预算耗尽后不再重试，避免永久性故障死循环
+            max_retries = int(task.max_retries or 0)
             failed = (
                 db.query(CaseRun)
-                .filter(CaseRun.task_id == task.id, CaseRun.status.in_(("failed", "timeout")))
+                .filter(CaseRun.task_id == task.id, CaseRun.status.in_(("failed", "timeout")),
+                        CaseRun.attempt <= max_retries)
                 .count()
             )
             if failed <= 0:

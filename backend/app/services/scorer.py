@@ -280,9 +280,14 @@ def parse_judge_response(text: Optional[str]) -> Optional[dict]:
 def judge_case(db: Session, case: CaseRun, question: Optional[Question], judge_cfg: Any) -> Optional[dict]:
     """调用裁判模型评分单用例；任何失败都返回 None（记日志，绝不向上抛）。
 
-    网关异常（超时/限流等）不重试：llm_client 内部已做指数退避重试，此处再重试
-    只会成倍拉长耗时；仅"返回了内容但解析失败"时重试 1 次。
+    web_dev 类题目走统一评分标准裁判（webdev_judge，五维固定分值），
+    其余类别走三维度裁判。网关异常（超时/限流等）不重试：llm_client 内部
+    已做指数退避重试，此处再重试只会成倍拉长耗时；仅"返回了内容但解析
+    失败"时重试 1 次。
     """
+    if question is not None and (getattr(question, "category", "") or "") == "web_dev":
+        from . import webdev_judge
+        return webdev_judge.judge_webdev_case(db, case, question, judge_cfg)
     steps = (
         db.query(StepLog)
         .filter(StepLog.case_run_id == case.id)
@@ -311,9 +316,16 @@ def judge_case(db: Session, case: CaseRun, question: Optional[Question], judge_c
 
 
 def judge_score_100(judge: Optional[dict]) -> Optional[float]:
-    """裁判分（0-100）= 三维度均分 × 10；裁判数据缺失返回 None。"""
+    """裁判分（0-100）。
+
+    - web_dev 统一评分标准：judge.total 即 0-100 总分（五维固定分值加和）；
+    - 通用三维度：均分 × 10。裁判数据缺失返回 None。
+    """
     if not isinstance(judge, dict):
         return None
+    total = judge.get("total")
+    if isinstance(total, (int, float)) and not isinstance(total, bool):
+        return round(float(total), 2)
     values = []
     for dimension in JUDGE_DIMENSIONS:
         value = judge.get(dimension)

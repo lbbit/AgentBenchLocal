@@ -86,11 +86,13 @@ async def preview_stream(websocket: WebSocket, case_run_id: int):
 
 @frames_router.get("/{case_id}/frames")
 def list_case_frames(case_id: int):
-    """回放清单：每帧 step/url/action/thought/文件名（按帧序）。"""
+    """回放清单：每帧 step/url/action/thought/文件名（按帧序）。
+
+    无帧（非 Web 任务或未执行）返回空数组而非 404——前端探测式调用，
+    404 会触发全局错误 toast 干扰用户。
+    """
     manifest = load_manifest(case_id)
-    if manifest is None:
-        raise HTTPException(status_code=404, detail="该用例没有截图帧（非 Web 任务或未执行）")
-    return ok(manifest)
+    return ok(manifest or [])
 
 
 @frames_router.get("/{case_id}/frames/image/{filename}")

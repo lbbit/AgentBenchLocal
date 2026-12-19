@@ -48,6 +48,10 @@ import type {
   MasterConfig,
   WebEnvironment,
   CrawlResult,
+  WebdevWorkList,
+  WebdevWorkDetail,
+  WebdevTaskItem,
+  WebdevCrawlResult,
 } from "@/api/types"
 
 /* ============================== 健康检查 ============================== */
@@ -336,3 +340,30 @@ export const listWebEnvironments = (): Promise<WebEnvironment[]> =>
 /** POST /api/webtasks/crawl 从可信公开来源爬取收录 Web Agent 任务 */
 export const crawlWebTasks = (maxItems = 20): Promise<CrawlResult> =>
   http.post<CrawlResult>("/webtasks/crawl", { max_items: maxItems })
+
+/* ========================= 前端开发竞技场（web_dev） ========================= */
+
+/** GET /api/webdev/works 成品作品分页列表 */
+export const listWebdevWorks = (params?: {
+  page?: number
+  page_size?: number
+  task_id?: number
+  model_id?: number
+  question_id?: number
+}): Promise<WebdevWorkList> => http.get<WebdevWorkList>("/webdev/works", params as QueryParams)
+
+/** GET /api/webdev/works/{id} 作品详情 */
+export const getWebdevWork = (caseRunId: number): Promise<WebdevWorkDetail> =>
+  http.get<WebdevWorkDetail>(`/webdev/works/${caseRunId}`)
+
+/** GET /api/webdev/works/{id}/html 成品 HTML 原文（iframe src / 轮询观看开发过程） */
+export const webdevWorkHtmlUrl = (caseRunId: number): string =>
+  `/api/webdev/works/${caseRunId}/html`
+
+/** GET /api/webdev/tasks 包含 web_dev 用例的任务清单 */
+export const listWebdevTasks = (): Promise<WebdevTaskItem[]> =>
+  http.get<WebdevTaskItem[]>("/webdev/tasks")
+
+/** POST /api/webdev/prompts/crawl 爬取收录前端开发提示词 */
+export const crawlWebdevPrompts = (maxItems = 60): Promise<WebdevCrawlResult> =>
+  http.post<WebdevCrawlResult>("/webdev/prompts/crawl", { max_items: maxItems })

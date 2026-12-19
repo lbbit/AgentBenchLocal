@@ -60,7 +60,7 @@ export function FrameReplay({ caseId, frames, initialIndex = 0 }: FrameReplayPro
       {/* 大图预览 */}
       <div className="overflow-hidden rounded-lg border bg-black">
         <img
-          src={caseFrameImageUrl(caseId, current.filename)}
+          src={caseFrameImageUrl(caseId, current.filename ?? current.file ?? "")}
           alt={`第 ${current.index} 帧画面`}
           className="mx-auto max-h-[420px] w-full object-contain"
         />

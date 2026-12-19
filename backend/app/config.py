@@ -43,5 +43,9 @@ PUBLIC_BASE_URL = os.environ.get("AB_PUBLIC_BASE_URL") or (
 WORKSPACES_DIR = DATA_DIR / "workspaces"
 WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
 
+# 前端开发（web_dev）作品目录：每用例一个单文件 HTML 成品
+WEBDEV_WORKS_DIR = DATA_DIR / "webdev_works"
+WEBDEV_WORKS_DIR.mkdir(parents=True, exist_ok=True)
+
 # 前端构建产物目录（存在时由 main.py 挂载静态资源）
 FRONTEND_DIST_DIR = BASE_DIR.parent / "frontend" / "dist"

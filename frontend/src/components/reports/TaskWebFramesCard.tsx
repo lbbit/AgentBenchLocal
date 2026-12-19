@@ -234,7 +234,7 @@ export function TaskWebFramesCard({ taskId }: { taskId: number }) {
                       aria-label={`放大查看${label}`}
                     >
                       <img
-                        src={caseFrameImageUrl(model.caseId, model.frames[index].filename)}
+                        src={caseFrameImageUrl(model.caseId, model.frames[index].filename ?? model.frames[index].file ?? "")}
                         alt={`${model.modelName} ${label}`}
                         loading="lazy"
                         className="h-24 w-40 rounded-md border object-cover transition-colors group-hover:border-primary/60"
@@ -261,7 +261,7 @@ export function TaskWebFramesCard({ taskId }: { taskId: number }) {
                 return (
                   <div key={model.modelId} className="space-y-1.5 rounded-lg border p-2">
                     <img
-                      src={caseFrameImageUrl(model.caseId, lastFrame.filename)}
+                      src={caseFrameImageUrl(model.caseId, lastFrame.filename ?? lastFrame.file ?? "")}
                       alt={`${model.modelName} 最终画面`}
                       loading="lazy"
                       className="h-36 w-full rounded-md border object-cover"

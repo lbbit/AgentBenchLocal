@@ -381,7 +381,9 @@ export interface FrameManifestItem {
   title?: string | null
   action?: string | null
   /** 帧图片文件名（step_0001.jpg），拼 /api/cases/{id}/frames/image/{filename} 取图 */
-  filename: string
+  filename?: string
+  /** 历史帧清单的文件名字段（旧数据兼容） */
+  file?: string
 }
 
 /** POST /api/ai/chat 消息 */
@@ -394,6 +396,58 @@ export interface AiChatMessage {
 export interface AiChatResult {
   reply: string
   tool_trace: Array<Record<string, unknown>>
+}
+
+/* ========================= 前端开发竞技场（web_dev） ========================= */
+
+/** GET /api/webdev/works 作品条目（联表题目/模型/打分） */
+export interface WebdevWork {
+  case_run_id: number
+  task_id: number
+  question_id: number
+  question_title?: string | null
+  model_id: number
+  model_name?: string | null
+  status: CaseStatus
+  duration_ms?: number | null
+  total_tokens: number
+  final_score?: number | null
+  /** 裁判原始评分（web_dev 为五维 rubric 结构） */
+  judge?: Record<string, unknown> | null
+  has_html: boolean
+  finished_at?: string | null
+}
+
+/** GET /api/webdev/works 分页响应 */
+export interface WebdevWorkList {
+  items: WebdevWork[]
+  total: number
+  page: number
+  page_size: number
+}
+
+/** GET /api/webdev/works/{id} 作品详情（含提示词与裁判明细） */
+export interface WebdevWorkDetail extends WebdevWork {
+  prompt?: string | null
+  question_tags?: string[] | null
+  difficulty?: string | null
+  error?: string | null
+}
+
+/** GET /api/webdev/tasks 竞技场任务清单条目 */
+export interface WebdevTaskItem {
+  id: number
+  name: string
+  status: string
+  created_at?: string | null
+}
+
+/** POST /api/webdev/prompts/crawl 爬取结果 */
+export interface WebdevCrawlResult {
+  inserted: number
+  skipped: number
+  failed_sources: string[]
+  sources: string[]
 }
 
 /** GET /api/ai/onboarding 新用户引导 */

@@ -1,0 +1,319 @@
+"""前端开发（web_dev）模块测试：引擎提取/落盘、裁判解析/归一、客观判分、
+works API、内置 Web Agent 题目迁移。全部离线（LLM 调用经 mock 拦截）。"""
+import json
+
+import pytest
+
+from app import config
+from app.database import SessionLocal
+from app.models import Question
+from app.services import webdev_engine, webdev_judge, webtask_seed
+from app.services.checker import check
+from tests.helpers import make_case, make_model, make_question, make_task
+
+
+@pytest.fixture()
+def db_session():
+    """测试内数据库会话（表清理由 conftest.clean_tables autouse 负责）。"""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+# ---------------------------------------------------------------------
+# extract_html：模型响应 → 完整 HTML
+# ---------------------------------------------------------------------
+
+DOCTYPE_HTML = "<!DOCTYPE html><html><head><title>t</title></head><body><h1>hi</h1></body></html>"
+
+
+class TestExtractHtml:
+    def test_doctype_preferred(self):
+        text = f"说明文字 {DOCTYPE_HTML} 尾部说明"
+        assert webdev_engine.extract_html(text) == DOCTYPE_HTML
+
+    def test_html_wrapped(self):
+        text = "```html\n<html><body><p>x</p></body></html>\n```"
+        assert webdev_engine.extract_html(text) == "<html><body><p>x</p></body></html>"
+
+    def test_fence_body_fallback(self):
+        text = "```\n<html><body><div>ok</div></body></html>\n```"
+        assert webdev_engine.extract_html(text) is not None
+
+    def test_plain_text_returns_none(self):
+        assert webdev_engine.extract_html("抱歉，我无法完成该任务。") is None
+        assert webdev_engine.extract_html("") is None
+
+
+# ---------------------------------------------------------------------
+# 成品落盘：work_html_path / read_work_html
+# ---------------------------------------------------------------------
+
+class TestWorkHtmlPersistence:
+    def test_roundtrip(self, tmp_path):
+        path = webdev_engine.work_html_path(999001)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(DOCTYPE_HTML, encoding="utf-8")
+        try:
+            assert webdev_engine.read_work_html(999001) == DOCTYPE_HTML
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_missing_returns_none(self):
+        assert webdev_engine.read_work_html(999002) is None
+
+
+# ---------------------------------------------------------------------
+# run_webdev_case：mock LLM 两轮生成
+# ---------------------------------------------------------------------
+
+class _FakeModel:
+    id = 1
+    name = "fake"
+
+
+def _fake_question(content="做一个番茄钟页面", metadata=None):
+    return Question(
+        dataset="webdev-builtin", category="web_dev", title="番茄钟",
+        content=content,
+        metadata_json=json.dumps(metadata, ensure_ascii=False) if metadata else None,
+        content_hash="hash-fake",
+    )
+
+
+class TestRunWebdevCase:
+    def test_two_rounds_writes_artifact(self, monkeypatch):
+        responses = [
+            {"content": DOCTYPE_HTML, "usage": {"prompt_tokens": 100, "completion_tokens": 200}},
+            {"content": DOCTYPE_HTML.replace("<h1>hi</h1>", "<h1>hi2</h1>"),
+             "usage": {"prompt_tokens": 150, "completion_tokens": 250}},
+        ]
+        calls = {"count": 0}
+
+        def fake_chat(model_cfg, messages, **kwargs):
+            response = responses[min(calls["count"], len(responses) - 1)]
+            calls["count"] += 1
+            return response
+
+        monkeypatch.setattr(webdev_engine.llm_client, "chat", fake_chat)
+        question = _fake_question()
+        steps = []
+        result = webdev_engine.run_webdev_case(
+            question, _FakeModel(), None, 999003, step_logger=steps.append)
+        try:
+            assert calls["count"] == 2
+            assert result.usage["prompt_tokens"] == 250
+            assert result.usage["completion_tokens"] == 450
+            assert result.error is None
+            assert webdev_engine.read_work_html(999003) == responses[1]["content"]
+            step_types = [step["type"] for step in steps]
+            assert "thought" in step_types and "code" in step_types and "answer" in step_types
+        finally:
+            webdev_engine.work_html_path(999003).unlink(missing_ok=True)
+
+    def test_no_html_first_round_raises(self, monkeypatch):
+        def fake_chat(model_cfg, messages, **kwargs):
+            return {"content": "我不会写网页", "usage": {}}
+
+        monkeypatch.setattr(webdev_engine.llm_client, "chat", fake_chat)
+        with pytest.raises(webdev_engine.EngineError):
+            webdev_engine.run_webdev_case(_fake_question(), _FakeModel(), None, 999004)
+
+    def test_config_from_metadata(self):
+        question = _fake_question(metadata={"max_rounds": 9, "time_budget_seconds": 30, "temperature": 0.5})
+        cfg = webdev_engine._normalize_config(None, question)
+        assert cfg.max_rounds == 4  # 夹取到上限 4
+        assert cfg.time_budget_seconds == 60  # 夹取到下限 60
+        assert cfg.temperature == 0.5
+
+
+# ---------------------------------------------------------------------
+# 裁判：parse_webdev_judge / 归一
+# ---------------------------------------------------------------------
+
+VALID_JUDGE = {
+    "visual": 20, "functional": 22, "interaction": 16,
+    "code_quality": 12, "creativity": 10,
+    "evidence": {"functional": "计时/暂停/重置均已实现"},
+    "reason": "整体完成度高",
+}
+
+
+class TestParseWebdevJudge:
+    def test_strict_json(self):
+        judge = webdev_judge.parse_webdev_judge(json.dumps(VALID_JUDGE, ensure_ascii=False))
+        assert judge is not None
+        assert judge["total"] == 80.0
+        assert judge["rubric_version"] == webdev_judge.RUBRIC_VERSION
+
+    def test_fenced_json(self):
+        text = "```json\n" + json.dumps(VALID_JUDGE) + "\n```"
+        assert webdev_judge.parse_webdev_judge(text)["total"] == 80.0
+
+    def test_embedded_json(self):
+        text = "评分如下：" + json.dumps(VALID_JUDGE, ensure_ascii=False) + " 以上。"
+        assert webdev_judge.parse_webdev_judge(text)["visual"] == 20
+
+    def test_clamped_to_dimension_max(self):
+        parsed = dict(VALID_JUDGE, visual=99, interaction=-5)
+        judge = webdev_judge.parse_webdev_judge(json.dumps(parsed))
+        assert judge["visual"] == 25
+        assert judge["interaction"] == 0
+
+    def test_missing_dimension_returns_none(self):
+        parsed = {k: v for k, v in VALID_JUDGE.items() if k != "creativity"}
+        assert webdev_judge.parse_webdev_judge(json.dumps(parsed)) is None
+
+    def test_garbage_returns_none(self):
+        assert webdev_judge.parse_webdev_judge("完全不是 JSON") is None
+        assert webdev_judge.parse_webdev_judge("") is None
+        assert webdev_judge.parse_webdev_judge(None) is None
+
+
+# ---------------------------------------------------------------------
+# 客观判分：checker web_dev 分支
+# ---------------------------------------------------------------------
+
+class TestCheckerWebdev:
+    def _question(self):
+        return _fake_question(content="做一个页面")
+
+    def test_missing_context_returns_none(self):
+        result = check(self._question(), "已生成网页", context=None)
+        assert result["is_correct"] is None
+
+    def test_missing_file_returns_zero(self):
+        result = check(self._question(), "已生成网页", context={"case_run_id": 999005})
+        assert result["is_correct"] == 0
+
+    def test_valid_html_returns_one(self):
+        long_html = DOCTYPE_HTML.replace(
+            "<h1>hi</h1>",
+            "<h1>hi</h1>" + "<p>内容段落，用于满足最小长度要求。</p>" * 10,
+        )
+        path = webdev_engine.work_html_path(999006)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(long_html, encoding="utf-8")
+        try:
+            result = check(self._question(), "已生成网页", context={"case_run_id": 999006})
+            assert result["is_correct"] == 1
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_truncated_html_returns_zero(self):
+        path = webdev_engine.work_html_path(999007)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("<html><body>截断", encoding="utf-8")
+        try:
+            result = check(self._question(), "已生成网页", context={"case_run_id": 999007})
+            assert result["is_correct"] == 0
+        finally:
+            path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------
+# works API
+# ---------------------------------------------------------------------
+
+class TestWebdevApi:
+    def _make_work(self, db_session, html=DOCTYPE_HTML):
+        question = make_question(db_session, category="web_dev", content="做一个番茄钟")
+        model = make_model(db_session)
+        task = make_task(db_session, model, [question.id])
+        case = make_case(db_session, task, question, model, final_answer="网页已生成")
+        path = webdev_engine.work_html_path(case.id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(html, encoding="utf-8")
+        return question, model, task, case, path
+
+    def test_works_list_and_detail(self, client, db_session):
+        _question, model, _task, case, path = self._make_work(db_session)
+        try:
+            data = client.get("/api/webdev/works").json()["data"]
+            assert data["total"] == 1
+            item = data["items"][0]
+            assert item["case_run_id"] == case.id
+            assert item["model_name"] == model.name
+            assert item["has_html"] is True
+
+            detail = client.get(f"/api/webdev/works/{case.id}").json()["data"]
+            assert detail["prompt"] == "做一个番茄钟"
+            assert detail["question_tags"] is not None
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_work_html_endpoint(self, client, db_session):
+        _question, _model, _task, case, path = self._make_work(db_session)
+        try:
+            response = client.get(f"/api/webdev/works/{case.id}/html")
+            assert response.status_code == 200
+            assert "text/html" in response.headers["content-type"]
+            assert DOCTYPE_HTML in response.text
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_work_html_pending_returns_placeholder(self, client, db_session):
+        """用例存在但成品未落盘（开发中）→ 200 占位页，避免 iframe 轮询 404 噪音。"""
+        question = make_question(db_session, category="web_dev", content="做一个页面")
+        model = make_model(db_session)
+        task = make_task(db_session, model, [question.id])
+        case = make_case(db_session, task, question, model)
+        response = client.get(f"/api/webdev/works/{case.id}/html")
+        assert response.status_code == 200
+        assert "text/html" in response.headers["content-type"]
+        assert "开发中" in response.text
+
+    def test_work_html_unknown_case_returns_404(self, client):
+        response = client.get("/api/webdev/works/999999/html")
+        assert response.status_code == 404
+
+    def test_tasks_endpoint(self, client, db_session):
+        _question, _model, task, _case, path = self._make_work(db_session)
+        try:
+            data = client.get("/api/webdev/tasks").json()["data"]
+            assert any(item["id"] == task.id for item in data)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------
+# 内置 Web Agent 题目迁移
+# ---------------------------------------------------------------------
+
+class TestMigrateBuiltinWebtasks:
+    def test_legacy_title_migrated_in_place(self, db_session):
+        legacy_content = "旧版题面内容"
+        question = Question(
+            dataset=webtask_seed.DATASET, category=webtask_seed.CATEGORY,
+            difficulty="easy", title="鹈鹕骑车 · 建站工作台",
+            content=legacy_content, content_hash="legacy-hash-1",
+        )
+        db_session.add(question)
+        db_session.commit()
+        original_id = question.id
+
+        migrated = webtask_seed.migrate_builtin_webtasks(db_session)
+        assert migrated >= 1
+        db_session.refresh(question)
+        assert question.id == original_id  # 原地更新，id 不变
+        assert question.title == "建站工作台 · 页面发布"
+        import hashlib
+        expected_content = webtask_seed.BUILTIN_WEBTASKS[0]["content"]
+        expected_hash = hashlib.sha256(
+            f"{webtask_seed.DATASET}:{expected_content}".encode("utf-8")
+        ).hexdigest()
+        assert question.content_hash == expected_hash
+
+    def test_idempotent_second_run(self, db_session):
+        question = Question(
+            dataset=webtask_seed.DATASET, category=webtask_seed.CATEGORY,
+            difficulty="easy", title="雨夜便利店 · 预算采购",
+            content="旧版题面", content_hash="legacy-hash-2",
+        )
+        db_session.add(question)
+        db_session.commit()
+
+        assert webtask_seed.migrate_builtin_webtasks(db_session) >= 1
+        # 第二次运行：老标题已不存在，不再迁移
+        assert webtask_seed.migrate_builtin_webtasks(db_session) == 0

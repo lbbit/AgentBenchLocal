@@ -15,7 +15,7 @@ from sqlalchemy import text
 
 from . import config
 from .api import ai, cases, dashboard, datasets, models, questions, scores, settings, tasks, templates
-from .api import preview, webtasks
+from .api import preview, webdev, webtasks
 from .database import SessionLocal, engine, init_db
 from .utils.response import fail, ok
 from .webenv import routes as webenv_routes
@@ -43,6 +43,7 @@ ROUTE_TABLE = [
     ("/api/cases", preview.frames_router),    # 迭代：Web 用例截图帧回放
     ("/api/ai", ai.router),                   # 迭代：AI 主控助手
     ("/api/webtasks", webtasks.router),       # 迭代：Web 任务环境与爬取收录
+    ("/api/webdev", webdev.router),           # v0.3：前端开发竞技场与作品专区
 ]
 
 # WebSocket 实时预览（/ws/preview/{case_id}）
@@ -61,7 +62,9 @@ async def lifespan(application: FastAPI):
     """
     init_db()
     _recover_orphan_downloads()
+    _migrate_legacy_webtasks()
     _seed_builtin_webtasks()
+    _seed_builtin_webdev_prompts()
     logger.info("数据库初始化完成: %s", config.DB_URL)
 
     scheduler_started = False
@@ -97,6 +100,42 @@ def _seed_builtin_webtasks():
         ensure_builtin_webtasks(db)
     except Exception:  # noqa: BLE001 种子失败不阻塞启动
         logger.exception("内置 Web 任务种子入库失败")
+    finally:
+        db.close()
+
+
+def _migrate_legacy_webtasks():
+    """历史内置 Web Agent 题目原地迁移（v0.2 早期把「鹈鹕骑车/雨夜便利店」
+
+    两个前端开发经典题名误用作浏览器操作题名；现改为中性操作题名，
+    保留 question id 与历史用例关联）。测试进程同样可跳过。
+    """
+    if os.environ.get("AB_SEED_WEBTASKS") == "0":
+        return
+    from .services.webtask_seed import migrate_builtin_webtasks
+
+    db = SessionLocal()
+    try:
+        migrated = migrate_builtin_webtasks(db)
+        if migrated:
+            logger.info("内置 Web Agent 题目迁移 %d 个", migrated)
+    except Exception:  # noqa: BLE001 迁移失败不阻塞启动
+        logger.exception("内置 Web Agent 题目迁移失败")
+    finally:
+        db.close()
+
+
+def _seed_builtin_webdev_prompts():
+    """内置前端开发提示词幂等入库（启动时执行一次）。"""
+    if os.environ.get("AB_SEED_WEBTASKS") == "0":
+        return
+    from .services.webdev_seed import ensure_builtin_webdev_prompts
+
+    db = SessionLocal()
+    try:
+        ensure_builtin_webdev_prompts(db)
+    except Exception:  # noqa: BLE001 种子失败不阻塞启动
+        logger.exception("内置前端开发提示词入库失败")
     finally:
         db.close()
 

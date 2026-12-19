@@ -2,6 +2,7 @@ import { NavLink, Outlet, useLocation } from "react-router-dom"
 import {
   BarChart3,
   Bot,
+  Code2,
   Columns3,
   Cpu,
   LayoutDashboard,
@@ -27,6 +28,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/models", label: "模型管理", icon: Cpu },
   { to: "/questions", label: "题库中心", icon: Library },
   { to: "/tasks", label: "评测任务", icon: ListChecks },
+  { to: "/webdev", label: "前端开发", icon: Code2 },
   { to: "/live-compare", label: "实时对比", icon: Columns3 },
   { to: "/reports", label: "对比报告", icon: BarChart3 },
   { to: "/settings", label: "系统设置", icon: Settings },
@@ -94,7 +96,7 @@ export function AppLayout() {
         {/* 底部版本信息（窄屏隐藏） */}
         <div className="border-t p-3">
           <p className="hidden text-xs text-muted-foreground lg:block">
-            本地评测平台 v0.2.0
+            本地评测平台 v0.3.0
           </p>
         </div>
       </aside>

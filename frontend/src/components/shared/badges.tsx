@@ -23,6 +23,10 @@ const DATASET_META: Record<string, TaxonomyMeta> = {
   mmlu: { label: "MMLU", className: "border-violet-500/30 bg-violet-500/10 text-violet-600 dark:text-violet-400" },
   toolbench: { label: "ToolBench", className: "border-cyan-500/30 bg-cyan-500/10 text-cyan-600 dark:text-cyan-400" },
   agentbench: { label: "AgentBench", className: "border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-600 dark:text-fuchsia-400" },
+  "webagent-builtin": { label: "Web任务", className: "border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-400" },
+  "webagent-crawled": { label: "Web爬取", className: "border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-400" },
+  "webdev-builtin": { label: "前端开发", className: "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400" },
+  "webdev-crawled": { label: "前端爬取", className: "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400" },
   custom: { label: "自定义", className: "border-slate-500/30 bg-slate-500/10 text-slate-600 dark:text-slate-400" },
 }
 
@@ -31,6 +35,8 @@ const CATEGORY_META: Record<string, TaxonomyMeta> = {
   reasoning: { label: "推理", className: "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400" },
   knowledge: { label: "知识", className: "border-violet-500/30 bg-violet-500/10 text-violet-600 dark:text-violet-400" },
   agent: { label: "Agent", className: "border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-600 dark:text-fuchsia-400" },
+  web_agent: { label: "浏览器操作", className: "border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-400" },
+  web_dev: { label: "前端开发", className: "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400" },
 }
 
 const DIFFICULTY_META: Record<string, TaxonomyMeta> = {

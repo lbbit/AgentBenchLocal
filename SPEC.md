@@ -332,5 +332,40 @@ id, dataset_key, status(pending/running/success/failed), progress REAL 0-1, tota
 - 系统报错单独归类记录（case_run.error_class），不干扰任务结果判定；UI 中报错信息折叠展示，支持查看完整执行链路。
 
 ### 10.5 Web Agent 内置题库
-- dataset=webagent-builtin，内置 5 环境：鹈鹕骑车·建站工作台、雨夜便利店·预算采购、信息检索、表单填写、商品下单。
+- dataset=webagent-builtin，内置 5 环境：建站工作台·页面发布、便利店·会员折扣采购、信息检索、表单填写、商品下单。
 - 每题含：完整任务描述、目标校验规则（checkpoints）、初始环境配置；支持分类标签（难度/场景类型/所需工具/预期步数）、自定义导入导出、AI 生成与爬取收录。
+- 历史迁移：v0.2 早期误用「鹈鹕骑车/雨夜便利店」作为浏览器操作题名，启动时按标题原地迁移为中性题名（保留 question id 与历史用例关联）。
+
+## 11. v0.3 增量契约（前端开发竞技场 web_dev）
+
+### 11.1 webdev_engine（前端开发引擎）
+- web_dev 类题目：模型根据提示词生成可直接在浏览器打开的单文件 HTML 作品。
+- 流程（可配轮数，默认 2）：初稿生成 → 自审改进；每轮代码即时落盘
+  `data/webdev_works/case_{id}.html`，前端轮询该文件即可实时观看开发过程演进。
+- 单请求超时下限 420s（整页生成耗时高于普通对话，取 max(模型 timeout, 时间预算, 420)）。
+- 留痕：step_logs 记录 thought/code/answer/system 步骤；成品 HTML 以文件保存（不入库）。
+- 异常语义与 agent_engine 一致：EngineError / TimeoutError / CaseCancelled。
+
+### 11.2 webdev_judge（统一评分标准裁判）
+- 固定五维 Rubric（webdev-rubric-v1）：视觉 25 + 功能 25 + 交互 20 + 代码质量 15 + 创意 15 = 100。
+- 维度分值写死、任何题目不得调权重——跨任务/跨模型分数可比性的基础。
+- 裁判必须逐维打分并给 evidence 证据，禁止只给总分；total 由系统加和。
+- 解析容错：严格 JSON → 剥围栏 → 配平候选段；维度分夹取到 [0, 满分]。
+
+### 11.3 web_dev 判分与调度
+- checker：客观门槛（成品存在 + ≥300 字符 + 含 <html>/</html>）→ is_correct；主观质量由裁判评分。
+- scheduler：category=web_dev → webdev_engine；category=web_agent → web_agent_engine；其余 → agent_engine。
+- scorer：judge_case 按 category 分派 webdev_judge；judge_score_100 优先读 judge.total。
+
+### 11.4 API（/api/webdev）
+- GET /works：成品作品分页列表（联表题目/模型/打分，支持 task_id/model_id/question_id 筛选）。
+- GET /works/{id}：作品详情（含提示词 + 裁判五维明细）；GET /works/{id}/html：成品原文
+  （iframe 直载；用例存在但成品未落盘时返回占位页而非 404，避免轮询噪音）。
+- GET /tasks：包含 web_dev 用例的任务清单；POST /prompts/crawl：从 modeltool.cn 等可信来源爬取提示词。
+
+### 11.5 前端（/webdev 前端开发竞技场）
+- Tab1 并行竞技场：选择任务 → 最多 4 用例同屏 iframe 并排（2/4 格布局），运行中每 8s
+  自动刷新观看开发过程；一键启动/继续、裁判打分；窗格展示状态/耗时/token/裁判分。
+- Tab2 作品集：作品网格（缩略预览/模型/得分/耗时/token/时间），点击弹窗查看完整预览 +
+  提示词 + 五维评分明细表；支持按模型筛选与分页。
+- 题库中心新增「前端开发题」tab：内置 16 条 + 爬取收录（modeltool.cn 41 条）+ 自定义录入。

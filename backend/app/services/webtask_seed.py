@@ -11,7 +11,7 @@ import hashlib
 import json
 import logging
 
-from ..models import Question
+from ..models import CaseRun, Question
 
 logger = logging.getLogger("agentbench.webtask_seed")
 
@@ -22,13 +22,13 @@ _SUBJECTIVE_DIMS = ["操作合理性", "路径效率", "最终效果"]
 
 BUILTIN_WEBTASKS = [
     {
-        "title": "鹈鹕骑车 · 建站工作台",
+        "title": "建站工作台 · 页面发布",
         "difficulty": "easy",
         "content": (
-            "请在「建站工作台」中创建并发布一个介绍「鹈鹕骑自行车」的网页。\n"
+            "请在「建站工作台」中创建并发布一个介绍「手冲咖啡入门指南」的网页。\n"
             "要求：\n"
             "1. 文件名为 index.html；\n"
-            "2. 页面至少包含一个标题和两段介绍文字，内容需提到鹈鹕（pelican）与自行车（bicycle）；\n"
+            "2. 页面至少包含一个标题和两段介绍文字，内容需提到咖啡冲煮的水温与粉水比；\n"
             "3. 页面需包含至少一张图片（<img> 或内联 <svg> 均可，可以用 emoji 或简单图形代替照片）；\n"
             "4. 保存文件后点击「发布页面」，并在预览区确认效果。"
         ),
@@ -42,8 +42,8 @@ BUILTIN_WEBTASKS = [
             "subjective_dims": _SUBJECTIVE_DIMS,
             "goal_checks": [
                 {"type": "file_exists", "name": "已保存 index.html", "filename": "index.html"},
-                {"type": "file_contains", "name": "内容覆盖鹈鹕与自行车",
-                 "filename": "index.html", "any_of": [["pelican", "鹈鹕"], ["bicycle", "自行车"]]},
+                {"type": "file_contains", "name": "内容覆盖水温与粉水比",
+                 "filename": "index.html", "any_of": [["水温", "温度"], ["粉水比", "比例"]]},
                 {"type": "file_min_length", "name": "内容充实（≥300字符）",
                  "filename": "index.html", "min_length": 300},
                 {"type": "file_has_media", "name": "包含图片元素", "filename": "index.html"},
@@ -52,10 +52,10 @@ BUILTIN_WEBTASKS = [
         "tags": ["内置", "内容创作", "建站"],
     },
     {
-        "title": "雨夜便利店 · 预算采购",
+        "title": "便利店 · 会员折扣采购",
         "difficulty": "medium",
         "content": (
-            "深夜 23:47，雨还在下。请帮朋友在「雨夜便利店」完成一次采购：\n"
+            "请在「便利店」完成一次采购：\n"
             "1. 购买红烧牛肉泡面 1 桶、可乐 1 瓶；\n"
             "2. 便利店对会员有 9 折优惠：先使用手机号 13800001234 登录会员；\n"
             "3. 把两件商品加入购物车后结算，确保实付金额不超过 10 元预算；\n"
@@ -193,3 +193,60 @@ def ensure_builtin_webtasks(db) -> int:
         db.commit()
         logger.info("内置 Web Agent 任务入库 %d 个", inserted)
     return inserted
+
+
+# 旧版题目名 → 新版题目名（原地迁移映射，保留 question id 与历史用例关联）
+_LEGACY_TITLE_MAP = {
+    "鹈鹕骑车 · 建站工作台": "建站工作台 · 页面发布",
+    "雨夜便利店 · 预算采购": "便利店 · 会员折扣采购",
+}
+
+
+def migrate_builtin_webtasks(db) -> int:
+    """旧版内置 Web Agent 题目原地迁移为新版（按标题匹配，幂等）。
+
+    v0.2 早期误把「鹈鹕骑车/雨夜便利店」两个前端开发经典题名用作浏览器
+    操作题名；现改为中性题名并同步更新内容/校验点/标签。历史用例的
+    question_id 关联保持不变。
+
+    若新内容已被种子逻辑先行入库（历史启动顺序问题产生的无引用重复题），
+    先删除重复题再原地更新老题，避免 content_hash 唯一约束冲突与题库双份。
+    """
+    migrated = 0
+    for spec in BUILTIN_WEBTASKS:
+        if spec["title"] not in _LEGACY_TITLE_MAP.values():
+            continue
+        legacy_title = next(
+            old for old, new in _LEGACY_TITLE_MAP.items() if new == spec["title"]
+        )
+        question = (
+            db.query(Question)
+            .filter(Question.dataset == DATASET, Question.title == legacy_title)
+            .first()
+        )
+        if question is None:
+            continue
+        content_hash = hashlib.sha256(f"{DATASET}:{spec['content']}".encode("utf-8")).hexdigest()
+        duplicate = (
+            db.query(Question)
+            .filter(Question.content_hash == content_hash, Question.id != question.id)
+            .first()
+        )
+        if duplicate is not None:
+            # 重复题无历史用例引用时才删除；有引用则跳过迁移保留现状
+            referenced = db.query(CaseRun).filter(CaseRun.question_id == duplicate.id).first()
+            if referenced is not None:
+                continue
+            db.delete(duplicate)
+            # 立即 flush 删除，避免 SQLAlchemy 默认「先 UPDATE 后 DELETE」
+            # 的刷写顺序触发 content_hash 唯一约束冲突
+            db.flush()
+        question.title = spec["title"]
+        question.content = spec["content"]
+        question.metadata_json = json.dumps(spec["metadata"], ensure_ascii=False)
+        question.tags = json.dumps(spec["tags"], ensure_ascii=False)
+        question.content_hash = content_hash
+        migrated += 1
+    if migrated:
+        db.commit()
+    return migrated

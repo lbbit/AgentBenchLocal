@@ -100,6 +100,8 @@ def save_frame_file(case_run_id: int, index: int, jpeg_bytes: bytes, info: dict)
         "action": info.get("action"),
         "thought": (info.get("thought") or "")[:300],
         "file": f"step_{index:04d}.jpg",
+        # filename 与 file 同值：前端 FrameManifestItem 契约字段（历史 frames.json 仅有 file）
+        "filename": f"step_{index:04d}.jpg",
     })
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
 
