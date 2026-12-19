@@ -1,7 +1,8 @@
 """种子数据脚本：测试模型 + 12 道内置 Agent 工具题。
 
 功能：
-1. 创建 backend/.env.test（已存在则跳过），内容为测试网关地址与密钥；
+1. 创建 backend/.env.test（已存在则跳过），内容为网关地址与密钥占位
+   （真实值请自行填写，也可用环境变量覆盖）；
 2. 读取 .env.test（自实现极简解析，不引入 python-dotenv；环境变量优先），
    model_configs 表为空时插入两个测试模型（qwen3.8-flash / hy3）；
 3. 无 seed 来源的 Agent 题时插入 12 道内置 Agent 工具调用题
@@ -23,11 +24,13 @@ from app.database import SessionLocal, init_db  # noqa: E402
 from app.models import ModelConfig, Question  # noqa: E402
 from app.services.dataset_hub import content_hash  # noqa: E402
 
-# .env.test 路径与默认内容（密钥不入 git：.gitignore 已忽略 .env.*）
+# .env.test 路径与默认内容（密钥不入 git：.gitignore 已忽略 .env.*）。
+# 默认仅生成占位配置：真实网关地址与 API Key 请自行填入 .env.test，
+# 或通过环境变量 AB_TEST_BASE_URL / AB_TEST_API_KEY 提供（环境变量优先）。
 ENV_TEST_PATH = config.BASE_DIR / ".env.test"
 ENV_TEST_DEFAULT_CONTENT = (
     "AB_TEST_BASE_URL=https://api.example.com/v1\n"
-    "AB_TEST_API_KEY=***REDACTED***\n"
+    "AB_TEST_API_KEY=\n"
 )
 
 # 种子题统一来源标记（幂等判断依据，与下载导入的题目区分）
