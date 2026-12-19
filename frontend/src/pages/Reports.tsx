@@ -16,6 +16,7 @@ import type { CompareReport, EvalTask } from "@/api/types"
 import { PageHeader } from "@/components/layout/PageHeader"
 import { EmptyStateCard } from "@/components/shared/display"
 import { CompareBarChart, JudgeRadarChart } from "@/components/reports/CompareCharts"
+import { ModelTrendCard } from "@/components/reports/ModelTrendCard"
 import { RankingTable, ScoreBreakdownTable, type RankingRow } from "@/components/reports/ReportTables"
 import { TaskReportPanel } from "@/components/reports/TaskReportPanel"
 import { TaskStatusBadge } from "@/components/tasks/taskMeta"
@@ -299,6 +300,9 @@ export default function ReportsPage() {
           </Card>
         </div>
       )}
+
+      {/* 模型趋势（阶段6）：单模型综合分/客观分历史走势 */}
+      <ModelTrendCard />
 
       {/* 单任务报告 */}
       <Card>

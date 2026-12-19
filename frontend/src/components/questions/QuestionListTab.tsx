@@ -16,8 +16,11 @@ import {
   ServerOff,
   Shapes,
   SquarePen,
+  Tag,
+  Tags,
   Trash2,
   Upload,
+  X,
   type LucideIcon,
 } from "lucide-react"
 import { useEffect, useState, type MouseEvent } from "react"
@@ -38,6 +41,7 @@ import { ConfirmDialog } from "@/components/shared/ConfirmDialog"
 import { EmptyStateCard } from "@/components/shared/display"
 import { formatTime, truncateText } from "@/components/shared/format"
 import { Pagination } from "@/components/shared/Pagination"
+import { BatchTagDialog } from "@/components/questions/BatchTagDialog"
 import { ImportDialog } from "@/components/questions/ImportDialog"
 import { QuestionDetailDialog } from "@/components/questions/QuestionDetailDialog"
 import { QuestionFormDialog } from "@/components/questions/QuestionFormDialog"
@@ -132,7 +136,14 @@ export function QuestionListTab({ refreshKey, onMutated }: QuestionListTabProps)
   const [difficultyFilter, setDifficultyFilter] = useState(FILTER_ALL)
   const [searchInput, setSearchInput] = useState("")
   const [search, setSearch] = useState("")
+  // 标签筛选（阶段6）：多标签逗号分隔 → ?tags=a,b（OR 语义）
+  const [tagFilterInput, setTagFilterInput] = useState("")
+  const [tagFilter, setTagFilter] = useState("")
   const [page, setPage] = useState(1)
+
+  // 勾选多题 → 批量打标签（阶段6）
+  const [selectedIds, setSelectedIds] = useState<number[]>([])
+  const [batchTagOpen, setBatchTagOpen] = useState(false)
 
   const [data, setData] = useState<Page<Question> | null>(null)
   const [loading, setLoading] = useState(true)
@@ -156,6 +167,15 @@ export function QuestionListTab({ refreshKey, onMutated }: QuestionListTabProps)
     return () => window.clearTimeout(timer)
   }, [searchInput])
 
+  // 标签筛选防抖（与搜索一致）：逗号分隔多标签，生效后回到第 1 页
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setTagFilter(tagFilterInput.trim())
+      setPage(1)
+    }, SEARCH_DEBOUNCE_MS)
+    return () => window.clearTimeout(timer)
+  }, [tagFilterInput])
+
   // 拉取题目列表：筛选/分页/父级刷新键任一变化时重新请求
   useEffect(() => {
     let cancelled = false
@@ -166,6 +186,7 @@ export function QuestionListTab({ refreshKey, onMutated }: QuestionListTabProps)
       category: categoryFilter === FILTER_ALL ? undefined : categoryFilter,
       difficulty: difficultyFilter === FILTER_ALL ? undefined : difficultyFilter,
       search: search || undefined,
+      tags: tagFilter || undefined,
       page,
       page_size: PAGE_SIZE,
     })
@@ -187,7 +208,12 @@ export function QuestionListTab({ refreshKey, onMutated }: QuestionListTabProps)
     return () => {
       cancelled = true
     }
-  }, [datasetFilter, categoryFilter, difficultyFilter, search, page, refreshKey])
+  }, [datasetFilter, categoryFilter, difficultyFilter, search, tagFilter, page, refreshKey])
+
+  // 翻页/筛选条件变化时清空勾选，避免跨页误操作
+  useEffect(() => {
+    setSelectedIds([])
+  }, [page, datasetFilter, categoryFilter, difficultyFilter, tagFilter, search])
 
   /** 筛选变更统一回到第 1 页 */
   const handleDatasetChange = (value: string) => {
@@ -201,6 +227,30 @@ export function QuestionListTab({ refreshKey, onMutated }: QuestionListTabProps)
   const handleDifficultyChange = (value: string) => {
     setDifficultyFilter(value)
     setPage(1)
+  }
+
+  /** 勾选/取消单题（阶段6 批量打标签） */
+  const toggleSelected = (id: number) => {
+    setSelectedIds(prev =>
+      prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]
+    )
+  }
+
+  /** 全选/取消全选当前页题目 */
+  const toggleSelectPage = () => {
+    const pageIds = (data?.items ?? []).map(item => item.id)
+    const allSelected = pageIds.length > 0 && pageIds.every(id => selectedIds.includes(id))
+    setSelectedIds(prev =>
+      allSelected
+        ? prev.filter(id => !pageIds.includes(id))
+        : Array.from(new Set([...prev, ...pageIds]))
+    )
+  }
+
+  /** 批量标签操作成功：刷新列表（onMutated 联动统计）并清空勾选 */
+  const handleBatchTagDone = () => {
+    setSelectedIds([])
+    onMutated()
   }
 
   const openCreateDialog = () => {
@@ -287,6 +337,29 @@ export function QuestionListTab({ refreshKey, onMutated }: QuestionListTabProps)
             className="w-[220px] pl-8"
           />
         </div>
+        {/* 标签筛选（阶段6）：多标签逗号分隔 → ?tags=a,b（OR 语义） */}
+        <div className="relative">
+          <Tag
+            className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+            aria-hidden="true"
+          />
+          <Input
+            value={tagFilterInput}
+            onChange={event => setTagFilterInput(event.target.value)}
+            placeholder="标签筛选，逗号分隔"
+            className="w-[190px] pl-8 pr-8"
+          />
+          {tagFilterInput !== "" && (
+            <button
+              type="button"
+              title="清空标签筛选"
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              onClick={() => setTagFilterInput("")}
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
+        </div>
         <div className="ml-auto flex flex-wrap items-center gap-2">
           <Button onClick={openCreateDialog}>
             <Plus aria-hidden="true" />
@@ -306,6 +379,23 @@ export function QuestionListTab({ refreshKey, onMutated }: QuestionListTabProps)
           </Button>
         </div>
       </div>
+
+      {/* 批量操作条（阶段6）：勾选 ≥1 题后出现 */}
+      {selectedIds.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-primary/30 bg-primary/5 px-3 py-2 text-sm">
+          <Tags className="h-4 w-4 text-primary" aria-hidden="true" />
+          <span>
+            已勾选 <strong className="tabular-nums">{selectedIds.length}</strong> 道题目
+          </span>
+          <Button size="sm" variant="outline" onClick={() => setBatchTagOpen(true)}>
+            <Tag aria-hidden="true" />
+            批量打标签
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => setSelectedIds([])}>
+            取消勾选
+          </Button>
+        </div>
+      )}
 
       {/* 题目表格 */}
       <div className="rounded-lg border">
@@ -330,7 +420,19 @@ export function QuestionListTab({ refreshKey, onMutated }: QuestionListTabProps)
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead className="pl-4">ID</TableHead>
+                <TableHead className="w-10 pl-4">
+                  <input
+                    type="checkbox"
+                    aria-label="全选当前页"
+                    className="h-4 w-4 cursor-pointer accent-primary"
+                    checked={
+                      (data?.items.length ?? 0) > 0 &&
+                      (data?.items ?? []).every(item => selectedIds.includes(item.id))
+                    }
+                    onChange={toggleSelectPage}
+                  />
+                </TableHead>
+                <TableHead className="pl-0">ID</TableHead>
                 <TableHead>数据集</TableHead>
                 <TableHead>分类</TableHead>
                 <TableHead>难度</TableHead>
@@ -347,7 +449,20 @@ export function QuestionListTab({ refreshKey, onMutated }: QuestionListTabProps)
                   className="cursor-pointer"
                   onClick={() => setDetailId(question.id)}
                 >
-                  <TableCell className="pl-4 font-mono text-xs text-muted-foreground">
+                  {/* 勾选列（阶段6）：阻止冒泡避免触发行点击详情 */}
+                  <TableCell
+                    className="pl-4"
+                    onClick={(event: MouseEvent<HTMLTableCellElement>) => event.stopPropagation()}
+                  >
+                    <input
+                      type="checkbox"
+                      aria-label={`勾选题目 #${question.id}`}
+                      className="h-4 w-4 cursor-pointer accent-primary"
+                      checked={selectedIds.includes(question.id)}
+                      onChange={() => toggleSelected(question.id)}
+                    />
+                  </TableCell>
+                  <TableCell className="pl-0 font-mono text-xs text-muted-foreground">
                     {question.id}
                   </TableCell>
                   <TableCell>
@@ -446,6 +561,13 @@ export function QuestionListTab({ refreshKey, onMutated }: QuestionListTabProps)
         onSaved={onMutated}
       />
       <ImportDialog open={importOpen} onOpenChange={setImportOpen} onImported={onMutated} />
+      {/* 批量打标签（阶段6）：成功后刷新列表并清空勾选 */}
+      <BatchTagDialog
+        open={batchTagOpen}
+        onOpenChange={setBatchTagOpen}
+        ids={selectedIds}
+        onDone={handleBatchTagDone}
+      />
       <ConfirmDialog
         open={deleteTarget !== null}
         onOpenChange={nextOpen => {

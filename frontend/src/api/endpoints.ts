@@ -5,6 +5,7 @@
 import { http, type QueryParams } from "@/api/client"
 import type {
   CaseDetail,
+  BatchTagPayload,
   CaseRun,
   CompareReport,
   DatasetInfo,
@@ -14,7 +15,9 @@ import type {
   ImportResult,
   ModelConfig,
   ModelTestResult,
+  ModelTrendPoint,
   ModelUpsertPayload,
+  EvalTemplate,
   Page,
   Question,
   QuestionListParams,
@@ -35,6 +38,7 @@ import type {
   TaskLogsParams,
   TaskReport,
   TaskScoreItem,
+  TemplateCreatePayload,
   DashboardSummary,
 } from "@/api/types"
 
@@ -88,6 +92,10 @@ export const exportQuestions = (params: { dataset?: string; category?: string })
 /** GET /api/questions/stats 题库统计 */
 export const getQuestionStats = (): Promise<QuestionStats> =>
   http.get<QuestionStats>("/questions/stats")
+
+/** POST /api/questions/batch-tags 批量打/删标签（阶段6），data 为更新数量 */
+export const batchTagQuestions = (payload: BatchTagPayload): Promise<number> =>
+  http.post<number>("/questions/batch-tags", payload)
 
 /* ============================== 数据集中心 datasets ============================== */
 
@@ -243,6 +251,22 @@ export const exportTaskReport = (taskId: number, format: "md" | "html"): Promise
 /** GET /api/reports/compare?task_ids=1,2 跨任务/跨模型对比数据 */
 export const getCompareReport = (taskIds: number[]): Promise<CompareReport> =>
   http.get<CompareReport>("/reports/compare", { task_ids: taskIds.join(",") })
+
+/** GET /api/reports/trend?model_id=&limit= 单模型历史趋势（按时间升序，阶段6） */
+export const getReportTrend = (modelId: number, limit = 10): Promise<ModelTrendPoint[]> =>
+  http.get<ModelTrendPoint[]>("/reports/trend", { model_id: modelId, limit })
+
+/* ============================== 配置模板 templates（阶段6） ============================== */
+
+/** GET /api/templates 模板列表（config_json 为 JSON 字符串） */
+export const listTemplates = (): Promise<EvalTemplate[]> => http.get<EvalTemplate[]>("/templates")
+
+/** POST /api/templates 保存配置模板 */
+export const createTemplate = (payload: TemplateCreatePayload): Promise<EvalTemplate> =>
+  http.post<EvalTemplate>("/templates", payload)
+
+/** DELETE /api/templates/{id} 删除模板 */
+export const deleteTemplate = (id: number): Promise<void> => http.del<void>(`/templates/${id}`)
 
 /* ============================== 仪表盘 dashboard ============================== */
 

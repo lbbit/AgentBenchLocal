@@ -69,6 +69,8 @@ export interface QuestionListParams {
   difficulty?: string
   search?: string
   tag?: string
+  /** 阶段6：多标签筛选（逗号分隔，OR 语义），对应 ?tags=a,b */
+  tags?: string
   page?: number
   page_size?: number
 }
@@ -97,6 +99,16 @@ export interface QuestionStats {
   by_dataset: Record<string, number>
   by_category: Record<string, number>
   by_difficulty: Record<string, number>
+}
+
+/** POST /api/questions/batch-tags 请求体（阶段6：勾选多题批量打/删标签） */
+export interface BatchTagPayload {
+  /** 目标题目 id 列表 */
+  ids: number[]
+  /** 本次操作的标签列表 */
+  tags: string[]
+  /** add = 追加标签；remove = 移除标签 */
+  mode: "add" | "remove"
 }
 
 /* ============================== 数据集中心 datasets ============================== */
@@ -569,6 +581,49 @@ export interface CompareReport {
   tasks: TaskReportData[]
   /** 模型视角：每模型跨任务对比 */
   models: CompareModelView[]
+}
+
+/** GET /api/reports/trend?model_id=&limit= 单模型历史趋势点（按时间升序，阶段6） */
+export interface ModelTrendPoint {
+  /** 关联任务 id */
+  task_id: number
+  /** 任务创建时间 */
+  created_at: string
+  /** 综合分（0-100） */
+  final: number | null
+  /** 客观分（0-100） */
+  objective: number | null
+  /** 裁判均分（0-10） */
+  judge_avg: number | null
+}
+
+/* ============================== 配置模板 templates（阶段6） ============================== */
+
+/** GET /api/templates 列表项（config_json 为 JSON 字符串，含任务创建表单参数） */
+export interface EvalTemplate {
+  id: number
+  name: string
+  /** JSON 字符串，解析后为 TemplateConfig */
+  config_json: string
+  created_at?: string | null
+}
+
+/** 模板 config 载荷：任务创建表单的完整快照（字段与 TaskCreatePayload 对齐 + 任务名） */
+export interface TemplateConfig {
+  /** 保存时的任务名（加载时回填任务名输入框） */
+  name?: string
+  model_ids?: number[]
+  question_filter?: QuestionFilter
+  judge_model_id?: number | null
+  concurrency?: number
+  max_retries?: number
+  agent_config?: AgentConfig
+}
+
+/** POST /api/templates 请求体 */
+export interface TemplateCreatePayload {
+  name: string
+  config: TemplateConfig
 }
 
 /* ============================== 仪表盘 dashboard ============================== */

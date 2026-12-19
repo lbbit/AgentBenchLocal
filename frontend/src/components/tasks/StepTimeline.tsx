@@ -132,10 +132,11 @@ function StepBody({ step, expanded }: { step: StepLog; expanded: boolean }) {
       </p>
     )
   } else {
-    // thought / error / system：纯文本
+    // thought / error / system：纯文本；thought 无留痕时给出明确占位提示（阶段6）
+    const placeholder = step.type === "thought" ? "（本轮无思考留痕）" : "（无内容）"
     body = (
       <p className="whitespace-pre-wrap break-words text-sm leading-relaxed">
-        {step.content || "（无内容）"}
+        {step.content || placeholder}
       </p>
     )
   }
