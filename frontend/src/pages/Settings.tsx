@@ -5,11 +5,18 @@
  * GET /api/settings 回填 → 修改 → PUT 保存（成功 toast，后端热生效）。
  * 只读信息卡：数据目录 / 数据库路径（由数据目录推导）/ 版本（GET /api/health）。
  */
-import { Database, FolderOpen, Loader2, Save, ServerOff, SlidersHorizontal, Tag } from "lucide-react"
+import { Bot, Database, FolderOpen, Loader2, Save, ServerOff, SlidersHorizontal, Tag } from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
 
-import { getHealth, getSettings, listModels, updateSettings } from "@/api/endpoints"
-import type { HealthInfo, ModelConfig, SettingsMap } from "@/api/types"
+import {
+  getHealth,
+  getMasterConfig,
+  getSettings,
+  listModels,
+  updateMasterConfig,
+  updateSettings,
+} from "@/api/endpoints"
+import type { HealthInfo, MasterConfig, ModelConfig, SettingsMap } from "@/api/types"
 import { PageHeader } from "@/components/layout/PageHeader"
 import { EmptyStateCard } from "@/components/shared/display"
 import { Button } from "@/components/ui/button"
@@ -24,10 +31,14 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Switch } from "@/components/ui/switch"
 import { toast } from "@/components/ui/use-toast"
 
 /** 裁判模型「不使用」哨兵值（与创建任务页一致） */
 const JUDGE_NONE = "none"
+
+/** 主控模型「不启用」哨兵值（master_model_id = null） */
+const MASTER_NONE = "none"
 
 /** 表单数值字段约束（与后端 settings_store._SETTING_CONSTRAINTS 对齐） */
 const FIELD_CONSTRAINTS = {
@@ -68,6 +79,51 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false)
   const [models, setModels] = useState<ModelConfig[]>([])
   const [health, setHealth] = useState<HealthInfo | null>(null)
+
+  /* ---- AI 主控模型配置（独立加载/保存，不影响原设置表单） ---- */
+  const [masterConfig, setMasterConfig] = useState<MasterConfig | null>(null)
+  const [masterModelId, setMasterModelId] = useState<string>(MASTER_NONE)
+  const [selfHeal, setSelfHeal] = useState(false)
+  const [savingMaster, setSavingMaster] = useState(false)
+
+  const loadMasterConfig = useCallback(async () => {
+    try {
+      const config = await getMasterConfig()
+      setMasterConfig(config)
+      setMasterModelId(config.master_model_id == null ? MASTER_NONE : String(config.master_model_id))
+      setSelfHeal(config.ai_self_heal === true)
+    } catch {
+      // 失败已由 client.ts 统一 toast；保留表单可编辑，保存时会再次校验
+      setMasterConfig(null)
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadMasterConfig()
+  }, [loadMasterConfig])
+
+  /** 保存主控模型配置：POST /api/ai/master */
+  const handleSaveMaster = async () => {
+    if (savingMaster) {
+      return
+    }
+    setSavingMaster(true)
+    try {
+      await updateMasterConfig({
+        master_model_id: masterModelId === MASTER_NONE ? null : Number(masterModelId),
+        ai_self_heal: selfHeal,
+      })
+      toast({
+        title: "AI 主控模型已保存",
+        description: "配置即时生效，AI 助手与主观评分将使用新的主控模型。",
+      })
+      await loadMasterConfig()
+    } catch {
+      // 失败已由 client.ts 统一 toast
+    } finally {
+      setSavingMaster(false)
+    }
+  }
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -215,6 +271,75 @@ export default function SettingsPage() {
             <Button onClick={() => void handleSave()} disabled={saving}>
               {saving ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Save aria-hidden="true" />}
               保存设置
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* AI 主控模型 */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Bot className="h-4 w-4" aria-hidden="true" />
+            AI 主控模型
+          </CardTitle>
+          <CardDescription>
+            主控模型用于 AI 助手对话、自然语言创建任务、报告解读、主观评分。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-5">
+          <div className="space-y-2">
+            <Label htmlFor="master-model-select">主控模型</Label>
+            <Select value={masterModelId} onValueChange={setMasterModelId}>
+              <SelectTrigger id="master-model-select" className="max-w-sm">
+                <SelectValue placeholder="选择主控模型" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value={MASTER_NONE}>不启用</SelectItem>
+                {(masterConfig?.available_models ?? []).map(model => (
+                  <SelectItem key={model.id} value={String(model.id)}>
+                    {model.name}（{model.model_id}）
+                  </SelectItem>
+                ))}
+                {/* 当前配置的模型已被禁用/删除时，保留原值展示避免选项丢失 */}
+                {masterConfig?.master_model_id != null &&
+                  !(masterConfig.available_models ?? []).some(
+                    model => model.id === masterConfig.master_model_id
+                  ) && (
+                    <SelectItem value={String(masterConfig.master_model_id)}>
+                      模型 #{masterConfig.master_model_id}（当前已不可用）
+                    </SelectItem>
+                  )}
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">
+              仅列出已启用的模型；选择「不启用」将关闭 AI 助手与 AI 相关能力。
+            </p>
+          </div>
+
+          <div className="flex items-start justify-between gap-4 rounded-lg border p-3.5">
+            <div className="space-y-1">
+              <Label htmlFor="ai-self-heal">故障自愈</Label>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                任务完成后 AI 自动分析失败原因并重试。
+              </p>
+            </div>
+            <Switch
+              id="ai-self-heal"
+              checked={selfHeal}
+              onCheckedChange={checked => setSelfHeal(checked)}
+              aria-label="故障自愈开关"
+            />
+          </div>
+
+          <div className="flex justify-end border-t pt-4">
+            <Button onClick={() => void handleSaveMaster()} disabled={savingMaster}>
+              {savingMaster ? (
+                <Loader2 className="animate-spin" aria-hidden="true" />
+              ) : (
+                <Save aria-hidden="true" />
+              )}
+              保存 AI 配置
             </Button>
           </div>
         </CardContent>

@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>云购商城</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif; background: #f4f6fb; color: #1f2937; min-height: 100vh; }
+  #msg { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 999; padding: 10px 26px; border-radius: 999px; font-size: 14px; box-shadow: 0 8px 20px rgba(30,64,175,.25); display: none; max-width: 82vw; }
+  #msg.ok { display: block; background: #16a34a; color: #fff; }
+  #msg.err { display: block; background: #dc2626; color: #fff; }
+  .topbar { background: #fff; border-bottom: 1px solid #e5e7eb; padding: 12px 28px; display: flex; align-items: center; gap: 14px; box-shadow: 0 2px 10px rgba(30,64,175,.08); position: sticky; top: 0; z-index: 10; }
+  .logo { font-size: 20px; font-weight: 700; color: #1d4ed8; white-space: nowrap; }
+  #searchInput { flex: 0 1 360px; padding: 9px 14px; font-size: 14px; border: 2px solid #2563eb; border-radius: 999px; color: #1f2937; font-family: inherit; }
+  #searchInput:focus { outline: none; border-color: #1d4ed8; }
+  .catwrap { font-size: 13px; color: #4b5563; display: inline-flex; align-items: center; gap: 6px; }
+  #catSel { padding: 8px 10px; font-size: 14px; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; color: #1f2937; font-family: inherit; }
+  #resetBtn { margin-left: auto; padding: 8px 14px; font-size: 13px; cursor: pointer; font-family: inherit; background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; border-radius: 8px; }
+  #resetBtn:hover { background: #dbeafe; }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 20px 24px 40px; }
+  .layout { display: grid; grid-template-columns: 1fr 320px; gap: 20px; align-items: start; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 14px; }
+  .product { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px 14px; text-align: center; box-shadow: 0 2px 8px rgba(30,64,175,.06); transition: box-shadow .15s, transform .15s; }
+  .product:hover { box-shadow: 0 8px 18px rgba(30,64,175,.14); transform: translateY(-2px); }
+  .product .emoji { font-size: 36px; }
+  .product .name { font-size: 14px; font-weight: 600; color: #111827; margin: 8px 0 4px; }
+  .product .meta { font-size: 12px; color: #6b7280; margin-bottom: 10px; }
+  .product button { width: 100%; padding: 8px 0; border: none; border-radius: 8px; background: #2563eb; color: #fff; font-size: 13px; cursor: pointer; font-family: inherit; }
+  .product button:hover { background: #1d4ed8; }
+  .cart { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px; position: sticky; top: 76px; box-shadow: 0 4px 14px rgba(30,64,175,.08); }
+  .cart h2 { font-size: 15px; color: #1d4ed8; margin-bottom: 10px; }
+  .cart-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px dashed #e5e7eb; font-size: 13px; }
+  .cart-item button { border: none; background: #fee2e2; color: #b91c1c; border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; font-family: inherit; }
+  .cart-item button:hover { background: #fecaca; }
+  .subtotal { font-size: 15px; font-weight: 700; color: #111827; margin: 12px 0 10px; }
+  .coupon-row { display: flex; gap: 8px; margin-bottom: 8px; }
+  .coupon-row input { flex: 1; padding: 8px 10px; font-size: 13px; min-width: 0; border: 1px solid #d1d5db; border-radius: 8px; color: #1f2937; font-family: inherit; }
+  .coupon-row button { padding: 8px 12px; font-size: 13px; border: none; border-radius: 8px; background: #f59e0b; color: #fff; cursor: pointer; font-family: inherit; }
+  .coupon-row button:hover { background: #d97706; }
+  .coupon-hint { font-size: 12px; color: #047857; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; padding: 6px 10px; margin-bottom: 8px; word-break: break-all; }
+  .promo { font-size: 12px; color: #92400e; background: #fffbeb; border: 1px dashed #fcd34d; border-radius: 8px; padding: 6px 10px; margin-bottom: 12px; }
+  .checkout { width: 100%; padding: 12px 0; border: none; border-radius: 10px; background: #f97316; color: #fff; font-size: 15px; font-weight: 700; cursor: pointer; font-family: inherit; }
+  .checkout:hover { background: #ea580c; }
+  .empty { font-size: 13px; color: #9ca3af; padding: 8px 0; }
+  .orders { margin-top: 20px; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px; box-shadow: 0 4px 14px rgba(30,64,175,.06); }
+  .orders h2 { font-size: 15px; color: #1d4ed8; margin-bottom: 10px; }
+  .order { display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px dashed #e5e7eb; font-size: 13px; }
+  .order .dim { display: block; color: #6b7280; font-size: 12px; margin-top: 3px; }
+  .order .amount { color: #ea580c; font-weight: 700; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="msg"></div>
+<header class="topbar">
+  <div class="logo">🛒 云购商城</div>
+  <input id="searchInput" type="text" placeholder="搜索商品">
+  <label class="catwrap">分类
+    <select id="catSel"></select>
+  </label>
+  <button id="resetBtn">↺ 重置环境</button>
+</header>
+<div class="wrap">
+  <div class="layout">
+    <section>
+      <div class="grid" id="productGrid"></div>
+    </section>
+    <aside class="cart">
+      <h2>🧺 购物车</h2>
+      <div id="cartBox"></div>
+      <div class="subtotal" id="cartSubtotal">商品小计：¥0.00</div>
+      <div class="coupon-row">
+        <input id="couponInput" type="text" placeholder="输入优惠码">
+        <button id="applyBtn">应用优惠券</button>
+      </div>
+      <div class="coupon-hint" id="couponHint" style="display:none;"></div>
+      <div class="promo">优惠说明：满100减10，优惠码 SAVE10</div>
+      <button id="checkoutBtn" class="checkout">结算下单</button>
+    </aside>
+  </div>
+  <section class="orders">
+    <h2>🧾 订单记录</h2>
+    <div id="orderList"></div>
+  </section>
+</div>
+<script>
+'use strict';
+const CASE = new URLSearchParams(location.search).get('case') || 'default';
+const API = '/webenv/shop/api';
+let state = null;
+let filterText = '';
+let filterCat = '全部';
+let msgTimer = null;
+
+function $(id) { return document.getElementById(id); }
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function showMsg(text, ok) {
+  const elMsg = $('msg');
+  elMsg.textContent = text;
+  elMsg.classList.remove('ok', 'err');
+  elMsg.classList.add(ok ? 'ok' : 'err');
+  clearTimeout(msgTimer);
+  msgTimer = setTimeout(function () { elMsg.classList.remove('ok', 'err'); }, 4000);
+}
+
+async function post(action, payload) {
+  try {
+    const res = await fetch(API + '/action?case=' + encodeURIComponent(CASE), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: action, payload: payload })
+    });
+    const data = await res.json();
+    if (data && data.ok) {
+      state = data.state;
+      render();
+      showMsg(data.message || '操作成功', true);
+    } else {
+      showMsg((data && data.message) || '操作失败', false);
+    }
+  } catch (err) {
+    showMsg('网络请求失败：' + err.message, false);
+  }
+}
+
+async function loadState() {
+  try {
+    const res = await fetch(API + '/state?case=' + encodeURIComponent(CASE));
+    state = await res.json();
+    render();
+  } catch (err) {
+    showMsg('加载状态失败：' + err.message, false);
+  }
+}
+
+async function resetEnv() {
+  try {
+    await fetch(API + '/reset?case=' + encodeURIComponent(CASE), { method: 'POST' });
+    await loadState();
+    showMsg('环境已重置', true);
+  } catch (err) {
+    showMsg('重置失败：' + err.message, false);
+  }
+}
+
+function itemsText(items) {
+  if (!Array.isArray(items)) return String(items == null ? '' : items);
+  return items.map(function (it) {
+    if (typeof it === 'string') return it;
+    if (it && typeof it === 'object') {
+      const name = it.name || it.product_id || '';
+      const qty = it.qty != null ? '×' + it.qty : '';
+      return name + qty;
+    }
+    return String(it);
+  }).join('、');
+}
+
+function renderCategory() {
+  const sel = $('catSel');
+  const cats = ['全部'];
+  const seen = {};
+  (state.products || []).forEach(function (p) {
+    if (p.category && !seen[p.category]) { seen[p.category] = true; cats.push(p.category); }
+  });
+  const prev = sel.value || filterCat;
+  sel.innerHTML = '';
+  cats.forEach(function (c) {
+    const opt = document.createElement('option');
+    opt.value = c;
+    opt.textContent = c;
+    sel.appendChild(opt);
+  });
+  filterCat = cats.indexOf(prev) >= 0 ? prev : '全部';
+  sel.value = filterCat;
+}
+
+function renderProducts() {
+  const grid = $('productGrid');
+  grid.innerHTML = '';
+  const kw = filterText.trim();
+  let count = 0;
+  (state.products || []).forEach(function (p) {
+    if (filterCat !== '全部' && p.category !== filterCat) return;
+    if (kw && String(p.name).indexOf(kw) < 0) return;
+    count++;
+    const card = el('div', 'product');
+    card.appendChild(el('div', 'emoji', p.emoji || '📦'));
+    card.appendChild(el('div', 'name', p.name));
+    card.appendChild(el('div', 'meta', '¥' + Number(p.price).toFixed(2) + ' · ' + p.category + ' · 库存' + p.stock));
+    const btn = el('button', null, '加入购物车');
+    btn.addEventListener('click', function () { post('add_to_cart', { product_id: p.id, qty: 1 }); });
+    card.appendChild(btn);
+    grid.appendChild(card);
+  });
+  if (!count) grid.appendChild(el('div', 'empty', '没有匹配的商品，换个关键词试试'));
+}
+
+function renderCart() {
+  const box = $('cartBox');
+  box.innerHTML = '';
+  const byId = {};
+  (state.products || []).forEach(function (p) { byId[p.id] = p; });
+  const cart = state.cart || [];
+  if (!cart.length) box.appendChild(el('div', 'empty', '购物车空空如也，先去逛逛吧～'));
+  let subtotal = 0;
+  cart.forEach(function (item) {
+    const p = byId[item.product_id] || {};
+    const qty = Number(item.qty || 0);
+    const sub = Number(p.price || 0) * qty;
+    subtotal += sub;
+    const row = el('div', 'cart-item');
+    row.appendChild(el('span', null, (p.name || item.product_id) + ' × ' + qty + ' = ¥' + sub.toFixed(2)));
+    const rm = el('button', null, '移除');
+    rm.addEventListener('click', function () { post('remove_from_cart', { product_id: item.product_id }); });
+    row.appendChild(rm);
+    box.appendChild(row);
+  });
+  $('cartSubtotal').textContent = '商品小计：¥' + subtotal.toFixed(2);
+  const hint = $('couponHint');
+  hint.textContent = '✅ 已应用优惠券：' + state.applied_coupon;
+  hint.style.display = state.applied_coupon ? 'block' : 'none';
+}
+
+function renderOrders() {
+  const list = $('orderList');
+  list.innerHTML = '';
+  const orders = state.orders || [];
+  if (!orders.length) {
+    list.appendChild(el('div', 'empty', '暂无订单，下单后在这里查看'));
+    return;
+  }
+  orders.forEach(function (o) {
+    const row = el('div', 'order');
+    const left = el('div');
+    left.appendChild(el('b', null, '订单 ' + o.id));
+    left.appendChild(el('span', 'dim', itemsText(o.items) + ' · 优惠：' +
+      (o.coupon ? o.coupon + ' -¥' + Number(o.discount || 0).toFixed(2) : '无')));
+    row.appendChild(left);
+    row.appendChild(el('div', 'amount', '实付 ¥' + Number(o.total || 0).toFixed(2)));
+    list.appendChild(row);
+  });
+}
+
+function render() {
+  renderCategory();
+  renderProducts();
+  renderCart();
+  renderOrders();
+}
+
+$('searchInput').addEventListener('input', function (e) {
+  filterText = e.target.value;
+  renderProducts();
+});
+
+$('catSel').addEventListener('change', function (e) {
+  filterCat = e.target.value;
+  renderProducts();
+});
+
+$('applyBtn').addEventListener('click', function () {
+  const code = $('couponInput').value.trim();
+  if (!code) { showMsg('请输入优惠码', false); return; }
+  post('apply_coupon', { code: code });
+});
+
+$('checkoutBtn').addEventListener('click', function () { post('checkout', {}); });
+
+$('resetBtn').addEventListener('click', resetEnv);
+loadState();
+</script>
+</body>
+</html>

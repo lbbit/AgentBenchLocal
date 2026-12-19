@@ -316,11 +316,22 @@ class Scheduler:
         step_buffer: List[dict] = []
         started = time.monotonic()
         try:
-            result = agent_engine.run_case(
-                question, model, agent_config,
-                step_logger=step_buffer.append,
-                cancel_check=lambda: self._is_cancel_requested(case_id),
-            )
+            if (getattr(question, "category", "") or "") == "web_agent":
+                # Web Agent 任务：Playwright 浏览器引擎（独立上下文/工作区/环境状态）
+                from . import web_agent_engine
+
+                result = web_agent_engine.run_web_case(
+                    question, model, agent_config,
+                    case_run_id=case.id,
+                    step_logger=step_buffer.append,
+                    cancel_check=lambda: self._is_cancel_requested(case_id),
+                )
+            else:
+                result = agent_engine.run_case(
+                    question, model, agent_config,
+                    step_logger=step_buffer.append,
+                    cancel_check=lambda: self._is_cancel_requested(case_id),
+                )
         except agent_engine.CaseCancelled as exc:
             self._on_case_cancelled(db, case, exc, step_buffer, started)
             return
@@ -352,7 +363,7 @@ class Scheduler:
     def _on_case_success(self, db, case: CaseRun, question, result, step_buffer, started):
         """成功收尾：判分 → 批量写步骤 → 更新用例 → 更新任务进度。"""
         duration_ms = int((time.monotonic() - started) * 1000)
-        grade = self._grade_safely(question, result.final_answer)
+        grade = self._grade_safely(question, result.final_answer, case_id=case.id)
         step_buffer.append({
             "type": "system",
             "content": f"客观判分: is_correct={grade['is_correct']}；{grade['detail']}",
@@ -367,6 +378,7 @@ class Scheduler:
         case.transcript = json.dumps(result.transcript, ensure_ascii=False)
         case.is_correct = grade["is_correct"]
         case.error = None
+        case.error_class = "none"  # 执行成功：错误分类复位（历史尝试的报错留在步骤日志中）
         case.finished_at = datetime.now()
         db.commit()
         self._update_task_progress(db, case.task_id)
@@ -374,12 +386,14 @@ class Scheduler:
     def _on_case_failure(self, db, case: CaseRun, task, exc: Exception, step_buffer, started):
         """失败收尾：可重试则重置 pending（延迟 3s），否则置 failed/timeout。"""
         duration_ms = int((time.monotonic() - started) * 1000)
+        error_class = self._classify_error(exc)
         step_buffer.append({"type": "error", "content": f"用例执行失败: {exc}", "duration_ms": duration_ms})
         max_retries = int(task.max_retries or 0) if task is not None else 0
         if case.attempt < max_retries:
             case.attempt += 1
             case.status = "pending"
             case.error = f"[第{case.attempt}次尝试失败] {exc}"
+            case.error_class = error_class
             case.finished_at = None
             self._write_steps(db, case.id, step_buffer)
             db.commit()
@@ -388,7 +402,8 @@ class Scheduler:
             logger.warning("用例失败将重试(%d/%d): case=%s, %s", case.attempt, max_retries, case.id, exc)
             return
         status = "timeout" if isinstance(exc, TimeoutError) else "failed"
-        self._finish_case(db, case, status=status, error=str(exc), steps=step_buffer, duration_ms=duration_ms)
+        self._finish_case(db, case, status=status, error=str(exc), steps=step_buffer,
+                          duration_ms=duration_ms, error_class=error_class)
 
     def _on_case_cancelled(self, db, case: CaseRun, exc: Exception, step_buffer, started):
         """取消收尾：用户取消 → cancelled；服务关闭中断 → 重置 pending（断点续跑）。"""
@@ -402,13 +417,16 @@ class Scheduler:
             return
         duration_ms = int((time.monotonic() - started) * 1000)
         step_buffer.append({"type": "error", "content": f"用例被取消: {exc}", "duration_ms": duration_ms})
-        self._finish_case(db, case, status="cancelled", error=str(exc), steps=step_buffer, duration_ms=duration_ms)
+        self._finish_case(db, case, status="cancelled", error=str(exc), steps=step_buffer,
+                          duration_ms=duration_ms, error_class="system")
 
-    def _finish_case(self, db, case: CaseRun, status, error, steps, duration_ms=None):
+    def _finish_case(self, db, case: CaseRun, status, error, steps, duration_ms=None,
+                     error_class: str = "system"):
         """终态收尾（failed/timeout/cancelled 通用）：写步骤 → 更新用例 → 进度。"""
         self._write_steps(db, case.id, steps)
         case.status = status
         case.error = error
+        case.error_class = error_class
         case.duration_ms = duration_ms
         case.finished_at = datetime.now()
         db.commit()
@@ -418,6 +436,7 @@ class Scheduler:
         """派发前置失败（如模型被删）：直接置 failed 并留痕。"""
         case.status = "failed"
         case.error = error
+        case.error_class = "system"
         case.finished_at = datetime.now()
         db.commit()
         logger.warning("用例派发失败: case=%s, %s", case.id, error)
@@ -429,7 +448,8 @@ class Scheduler:
             updated = (
                 db.query(CaseRun)
                 .filter(CaseRun.id == case_id, CaseRun.status == "running")
-                .update({"status": "failed", "error": error, "finished_at": datetime.now()})
+                .update({"status": "failed", "error": error, "error_class": "system",
+                         "finished_at": datetime.now()})
             )
             db.commit()
             if updated:
@@ -437,10 +457,24 @@ class Scheduler:
         except Exception:  # noqa: BLE001 DB 不可用时只能记录日志
             logger.exception("崩溃兜底写库失败 case=%s", case_id)
 
-    def _grade_safely(self, question, final_answer) -> dict:
+    @staticmethod
+    def _classify_error(exc: Exception) -> str:
+        """异常 → 错误分类（与任务结果解耦的三类故障来源）。
+
+        - network：网络异常（LLM 请求超时 / 连接失败）；
+        - system：系统底层报错（认证/参数/服务端错误/引擎内部异常等）；
+        - tool：工具调用异常（工具失败只作为观察写回、不中断循环，故不会
+          到达失败路径；保留该分类供步骤级统计使用）。
+        """
+        if isinstance(exc, TimeoutError) or isinstance(exc, agent_engine.LLMConnectionError):
+            return "network"
+        return "system"
+
+    def _grade_safely(self, question, final_answer, case_id: Optional[int] = None) -> dict:
         """客观判分（异常兜底为无法判分，绝不影响用例成功状态）。"""
         try:
-            return checker.check(question, final_answer)
+            context = {"case_run_id": case_id} if case_id is not None else None
+            return checker.check(question, final_answer, context=context)
         except Exception as exc:  # noqa: BLE001
             logger.exception("客观判分异常 question=%s", getattr(question, "id", None))
             return {"is_correct": None, "detail": f"判分内部异常: {exc}"}
@@ -511,6 +545,65 @@ class Scheduler:
             return  # 已被其他线程完成
         logger.info("任务完成: task=%s, status=%s, counts=%s", task.id, final_status, counts)
         self._auto_check_task(db, task.id)
+        self._maybe_self_heal(db, task)
+
+    def _maybe_self_heal(self, db, task: EvalTask):
+        """AI 故障自愈：任务完成后若有失败用例且开关开启，由主控模型分析并重试一次。
+
+        设计约束：只重置 failed/timeout 用例（网络/系统类故障），不改动任务结果
+        判定；分析结论以 system 步骤写入各用例留痕；任何异常都不影响任务完成。
+        """
+        try:
+            failed = (
+                db.query(CaseRun)
+                .filter(CaseRun.task_id == task.id, CaseRun.status.in_(("failed", "timeout")))
+                .count()
+            )
+            if failed <= 0:
+                return
+            from .settings_store import get_settings
+
+            settings = get_settings(db)
+            if not settings.get("ai_self_heal"):
+                return
+            master_id = settings.get("master_model_id")
+            if master_id is None:
+                return
+            from .ai_assistant import _tool_get_task_report, _tool_retry_failed_cases
+
+            report = _tool_get_task_report(db, {"task_id": task.id})
+            analysis = self._summarize_failure(report)
+            reset_info = _tool_retry_failed_cases(db, {"task_id": task.id})
+            if not reset_info.get("ok") or not reset_info.get("reset_cases"):
+                return
+            # 分析结论留痕到被重置的用例（system 步骤）
+            cases = (
+                db.query(CaseRun)
+                .filter(CaseRun.task_id == task.id, CaseRun.status == "pending")
+                .limit(50)
+                .all()
+            )
+            for case in cases:
+                self._write_steps(db, case.id, [{
+                    "type": "system",
+                    "content": f"AI 自愈: 检测到 {failed} 个失败用例，已自动重置重试。失败分析: {analysis}",
+                }])
+            logger.info("AI 自愈完成: task=%s, 重置 %s 个失败用例", task.id, reset_info.get("reset_cases"))
+        except Exception:  # noqa: BLE001 自愈失败不影响任务完成状态
+            logger.exception("AI 自愈异常 task=%s", task.id)
+
+    @staticmethod
+    def _summarize_failure(report: dict) -> str:
+        """失败报告 → 一句话归因（错误分类聚合）。"""
+        samples = report.get("failed_samples") or []
+        if not samples:
+            return "无失败样本"
+        classes = {}
+        for sample in samples:
+            classes[sample.get("error_class") or "system"] = classes.get(sample.get("error_class") or "system", 0) + 1
+        class_text = "、".join(f"{name}×{count}" for name, count in classes.items())
+        first_error = (samples[0].get("error") or "")[:120]
+        return f"错误分类分布[{class_text}]，示例: {first_error}"
 
     def _auto_check_task(self, db, task_id: int):
         """任务完成时自动客观判分（幂等：仅补判 is_correct 为 NULL 的成功用例）。"""
@@ -525,7 +618,7 @@ class Scheduler:
             question = db.get(Question, case.question_id)
             if question is None:
                 continue
-            grade = self._grade_safely(question, case.final_answer)
+            grade = self._grade_safely(question, case.final_answer, case_id=case.id)
             case.is_correct = grade["is_correct"]
             self._write_steps(db, case.id, [{
                 "type": "system",

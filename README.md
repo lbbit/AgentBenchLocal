@@ -4,13 +4,13 @@
 
 **本地大模型 Agent 能力自动化评测平台**
 
-*多模型批量并行评测 · 沙箱隔离 Agent 执行 · 全链路步骤回放 · 多维度自动打分 · 可视化对比报告*
+*多模型批量并行评测 · Web Agent 可视化对比 · AI 原生驱动 · 沙箱隔离执行 · 全链路步骤回放 · 多维度自动打分*
 
 [![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![React](https://img.shields.io/badge/React-18-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![SQLite](https://img.shields.io/badge/SQLite-3-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
-[![Tests](https://img.shields.io/badge/tests-289%20passed-brightgreen)](#-测试与质量)
+[![Tests](https://img.shields.io/badge/tests-329%20passed-brightgreen)](#-测试与质量)
 [![License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 [快速开始](#-快速开始) · [使用教程](#-使用教程) · [架构说明](#️-架构说明) · [内置数据集](#-内置数据集) · [FAQ](#-常见问题)
@@ -21,14 +21,19 @@
 
 纯本地运行的大模型 Agent 能力评测平台：数据全部存储在本地 SQLite，除题库下载外完全离线可用。零重型中间件依赖（无 Celery / Redis / Docker），一键安装、一键启动。
 
+v0.2 新增：**Web Agent 复杂任务评测**（内置浏览器环境 + Playwright 自动驾驶）、**多窗口实时预览对比**（最多 4 路直播同屏）、**AI 主控助手**（自然语言操作全平台）。
+
 ## ✨ 功能特性
 
+- **🌐 Web Agent 评测** — 内置 5 类经典 Web 任务环境（鹈鹕骑车建站、雨夜便利店、信息检索、表单填写、商品下单），基于 Playwright 的浏览器 Agent 自动驾驶（默认无人工确认，全程自主执行直到任务结束/超时）；每任务独立浏览器上下文/缓存/文件目录，互不影响；支持从 GitHub 等可信来源自动爬取收录优质 Web 任务，也支持 AI 一句话生成测试题
+- **🖥️ 多窗口实时对比（LiveCompare）** — 内置浏览器预览面板，最多 4 个任务窗口同屏并排直播，实时同步每个 Agent 的浏览器画面、当前步骤、动作说明与思考过程；2/4 格布局切换、单窗口放大、一键同时启动/停止、支持重播
+- **🧠 AI 主控助手** — 工具自带 AI 大脑（可配置任意 OpenAI 兼容主控模型）：一句话创建评测任务、解析总结报告、管理题库、生成测试题；任务失败自动分析原因并自愈重试；对 Web Agent 执行过程多维度主观打分；侧边对话式交互，支持上下文关联历史任务
 - **🔀 多模型管理** — 配置任意 OpenAI 接口兼容模型（本地 vLLM / Ollama / 中转服务 / 在线 API），支持并发数、超时、推理参数设置与一键连通性测试
 - **📚 题库中心** — 内置 7 类公开评测集一键下载（HumanEval、MBPP、GSM8K、MATH、MMLU、ToolBench、AgentBench），自动标准化入库、去重清洗；支持 JSONL 批量导入导出、自定义录入与自定义标签
 - **🤖 Agent 评测引擎** — 每任务独立上下文隔离，Function Calling 多步推理，内置受限 Python 沙箱（AST 白名单 + 子进程隔离 + 时长/目录限制）、计算器、文本检索工具
 - **⚙️ 任务调度** — 队列 + 并发控制、异常自动重试、暂停/终止、断点续跑、SSE 实时日志推送、GPU/显存超限自动暂停
-- **🎯 打分系统** — 客观指标（完成率/耗时/token/工具调用准确率）+ LLM-as-Judge 三维度 0-10 分（完成度/步骤合理性/逻辑正确性）+ 人工复核批注
-- **📊 可视化报告** — 仪表盘、多模型横向对比图表、单任务详细报告、模型历史趋势图，支持导出 Markdown / HTML
+- **🎯 打分系统** — 客观指标（完成率/耗时/token/工具调用准确率）+ LLM-as-Judge 三维度 0-10 分（完成度/步骤合理性/逻辑正确性）+ 人工复核批注；任务结果与系统报错严格分离，判分依据可追溯
+- **📊 可视化报告** — 仪表盘、多模型横向对比图表、单任务详细报告、模型历史趋势图，支持导出 Markdown / HTML；Web 任务附操作轨迹回放与关键步骤截图
 - **💾 任务模板** — 常用评测配置保存为模板一键复用
 - **🌙 深色模式** — 全局深色/浅色主题切换，响应式布局
 
@@ -39,10 +44,10 @@
 | ![仪表盘](docs/screenshots/dashboard.png) | ![模型管理](docs/screenshots/models.png) |
 | **题库中心** | **任务列表** |
 | ![题库中心](docs/screenshots/questions.png) | ![任务列表](docs/screenshots/tasks.png) |
-| **任务详情 · 步骤回放** | **报告对比** |
-| ![任务详情](docs/screenshots/task-detail.png) | ![报告对比](docs/screenshots/reports.png) |
-| **系统设置** | |
-| ![系统设置](docs/screenshots/settings.png) | |
+| **任务详情 · 步骤回放** | **实时对比（LiveCompare）** |
+| ![任务详情](docs/screenshots/task-detail.png) | ![实时对比](docs/screenshots/live-compare.png) |
+| **报告对比** | **系统设置** |
+| ![报告对比](docs/screenshots/reports.png) | ![系统设置](docs/screenshots/settings.png) |
 
 ## 🚀 快速开始
 
@@ -99,7 +104,9 @@ cd frontend && npm run build
 4. **监控执行**：任务列表查看进度；进入任务详情可实时查看日志流（SSE）、用例状态、暂停/终止/断点续跑。
 5. **步骤回放**：任务详情 → 用例 → 时间轴回放每一轮思考、工具调用参数、执行结果、耗时与 token 消耗。
 6. **打分与报告**：执行完成后自动客观判分 + LLM 裁判评分；「报告对比」页查看多模型横向对比图表与得分表格，可导出 Markdown/HTML；支持人工复核批注修正最终得分。
-7. **系统设置**：资源阈值（并发/GPU 保护）、默认配置、数据目录（只读展示）。
+7. **Web Agent 任务评测与实时对比**：题库中心选择 Web Agent 内置任务（或 AI 生成/爬取导入）→ 创建任务勾选多个模型 → 「实时对比」页勾选用例，最多 4 路浏览器直播同屏，实时查看每个 Agent 的操作画面与步骤说明；执行完成后报告页回放操作轨迹与关键步骤截图。
+8. **AI 助手**：点击右下角 AI 图标打开对话抽屉，用自然语言操作全平台——「用 Qwen 和 hy3 跑雨夜便利店任务」「总结这次测试结果」「生成 3 个电商下单测试题」；任务失败时 AI 自动分析原因并支持自愈重试。需先在「系统设置」配置主控模型。
+9. **系统设置**：资源阈值（并发/GPU 保护）、默认配置、主控 AI 模型、数据目录（只读展示）。
 
 ## 🏗️ 架构说明
 
@@ -111,30 +118,35 @@ agentbench-local/
 │   │   ├── config.py         # 路径/环境配置
 │   │   ├── database.py       # SQLAlchemy 引擎、建表、幂等 schema 迁移
 │   │   ├── api/              # REST 接口层（models/questions/datasets/tasks/
-│   │   │                     #   cases/scores/dashboard/settings/templates）
+│   │   │                     #   cases/scores/dashboard/settings/templates/
+│   │   │                     #   web_agent/ai）
 │   │   ├── models/           # ORM：question/model_config/task/case_run/
 │   │   │                     #   step_log/score/report/download_job/task_template/setting
 │   │   ├── schemas/          # Pydantic 请求/响应模型
 │   │   ├── services/         # 核心服务
-│   │   │   ├── scheduler.py      # 任务队列、并发控制、重试、断点续跑
-│   │   │   ├── agent_engine.py   # Agent 执行引擎（Function Calling 多步循环）
-│   │   │   ├── sandbox.py        # 受限 Python 沙箱（AST 白名单 + 子进程隔离）
-│   │   │   ├── tools.py          # 内置工具（python_exec/calculator/text_search）
-│   │   │   ├── llm_client.py     # OpenAI 兼容客户端（7类异常中文映射、超时预算）
-│   │   │   ├── checker.py        # 客观判分（单元测试/数值/选项/s_expression）
-│   │   │   ├── scorer.py         # 打分聚合（客观+裁判+人工复核）
-│   │   │   ├── reporter.py       # 报告生成与 MD/HTML 导出
-│   │   │   ├── dataset_hub.py    # 公开数据集下载解析（多源容灾）
-│   │   │   └── settings_store.py # 系统设置存取
+│   │   │   ├── scheduler.py        # 任务队列、并发控制、重试、断点续跑
+│   │   │   ├── agent_engine.py     # Agent 执行引擎（Function Calling 多步循环）
+│   │   │   ├── web_agent_engine.py # Web Agent 引擎（Playwright 自动驾驶、
+│   │   │   │                       #   浏览器通道降级 + 健康探测、独立上下文隔离）
+│   │   │   ├── ai_assistant.py     # AI 主控助手（Function Calling 工具集：
+│   │   │   │                       #   建任务/查题/析报告/生成题目/自愈重试/主观评分）
+│   │   │   ├── sandbox.py          # 受限 Python 沙箱（AST 白名单 + 子进程隔离）
+│   │   │   ├── tools.py            # 内置工具（python_exec/calculator/text_search）
+│   │   │   ├── llm_client.py       # OpenAI 兼容客户端（7类异常中文映射、超时预算）
+│   │   │   ├── checker.py          # 客观判分（单元测试/数值/选项/s_expression）
+│   │   │   ├── scorer.py           # 打分聚合（客观+裁判+人工复核）
+│   │   │   ├── reporter.py         # 报告生成与 MD/HTML 导出
+│   │   │   ├── dataset_hub.py      # 公开数据集下载解析（多源容灾）
+│   │   │   └── settings_store.py   # 系统设置存取
 │   │   └── utils/            # 统一响应包装等
 │   ├── scripts/              # seed.py 种子数据 · bench.py 性能基准
-│   ├── tests/                # pytest 289 个测试
+│   ├── tests/                # pytest 329 个测试
 │   └── data/                 # SQLite 数据库与下载缓存（运行时生成，已 gitignore）
 ├── frontend/                 # React 前端（构建产物由后端托管）
 │   └── src/
 │       ├── pages/            # Dashboard/Models/QuestionBank/TaskCreate/
-│       │                     #   TaskList/TaskDetail/Reports/Settings
-│       ├── components/       # 业务组件（按页面分目录）+ ui/（shadcn）
+│       │                     #   TaskList/TaskDetail/LiveCompare/Reports/Settings
+│       ├── components/       # 业务组件（按页面分目录）+ ui/（shadcn）+ AIDrawer
 │       └── api/              # 统一请求封装、端点定义、类型
 ├── docs/                     # 各阶段验收报告 + 截图证据
 ├── install.bat / start.bat / start-dev.bat
@@ -171,8 +183,9 @@ agentbench-local/
 | MMLU | 知识 | ≤500 题（8 学科采样） | 选项匹配 |
 | ToolBench | Agent 工具调用 | ≤50 题 | LLM 裁判 |
 | AgentBench | Agent 工具调用 | 20 题（知识图谱子集） | s_expression 精确匹配 |
+| Web Agent 内置任务 | Web Agent | 5 环境（鹈鹕骑车/雨夜便利店/信息检索/表单填写/商品下单） | 客观校验点 + AI 主观评分 |
 
-下载源：GitHub raw（直连 + gh-proxy 兜底）与 HuggingFace datasets-server（hf-mirror 兜底），多源容灾自动切换；网络不可达时支持 JSONL 批量导入。
+下载源：GitHub raw（直连 + gh-proxy 兜底）与 HuggingFace datasets-server（hf-mirror 兜底），多源容灾自动切换；网络不可达时支持 JSONL 批量导入。Web Agent 任务支持从 GitHub 等可信来源自动爬取收录，也可由 AI 助手一句话生成。
 
 ## ⚡ 性能数据
 
@@ -190,7 +203,7 @@ agentbench-local/
 ## 🧪 测试与质量
 
 ```bash
-# 后端全量测试（289 个）
+# 后端全量测试（329 个）
 cd backend && .venv/Scripts/python -m pytest -q
 
 # 性能基准（独立临时库，不触碰真实数据）

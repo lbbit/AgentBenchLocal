@@ -30,6 +30,9 @@ class CaseRun(Base):
     completion_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     tool_call_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     error: Mapped[Optional[str]] = mapped_column(Text)
+    # 错误分类（与任务结果解耦）：none=无 system=系统底层报错 network=网络异常 tool=工具调用异常
+    # 任务成功与否只看 is_correct（目标完成度），error_class 仅描述执行过程中的故障来源
+    error_class: Mapped[str] = mapped_column(Text, default="none", nullable=False)
     # 完整消息历史（回放用），TEXT 存 JSON
     transcript: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)

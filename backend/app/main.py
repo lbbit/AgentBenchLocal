@@ -14,9 +14,11 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from . import config
-from .api import cases, dashboard, datasets, models, questions, scores, settings, tasks, templates
+from .api import ai, cases, dashboard, datasets, models, questions, scores, settings, tasks, templates
+from .api import preview, webtasks
 from .database import SessionLocal, engine, init_db
 from .utils.response import fail, ok
+from .webenv import routes as webenv_routes
 
 # 日志：控制台输出，关键服务各自带命名 logger
 logging.basicConfig(
@@ -38,7 +40,16 @@ ROUTE_TABLE = [
     ("/api/scores", scores.scores_router),    # 阶段4：人工复核
     ("/api/reports", scores.reports_router),  # 阶段4：跨任务对比
     ("/api/templates", templates.router),     # 阶段6：任务配置模板
+    ("/api/cases", preview.frames_router),    # 迭代：Web 用例截图帧回放
+    ("/api/ai", ai.router),                   # 迭代：AI 主控助手
+    ("/api/webtasks", webtasks.router),       # 迭代：Web 任务环境与爬取收录
 ]
+
+# WebSocket 实时预览（/ws/preview/{case_id}）
+app_ws_routes = [(None, preview.ws_router)]
+
+# Web Agent 本地任务环境（/webenv/{env}/...，非 /api 前缀，供浏览器与 Agent 直接访问）
+WEBENV_MOUNT_PREFIX = "/webenv"
 
 
 @asynccontextmanager
@@ -50,6 +61,7 @@ async def lifespan(application: FastAPI):
     """
     init_db()
     _recover_orphan_downloads()
+    _seed_builtin_webtasks()
     logger.info("数据库初始化完成: %s", config.DB_URL)
 
     scheduler_started = False
@@ -69,6 +81,24 @@ async def lifespan(application: FastAPI):
         from .services.scheduler import scheduler
 
         scheduler.shutdown()
+
+
+def _seed_builtin_webtasks():
+    """内置 Web Agent 任务幂等入库（启动时执行一次）。
+
+    测试进程可通过 AB_SEED_WEBTASKS=0 跳过，避免污染题库计数类断言。
+    """
+    if os.environ.get("AB_SEED_WEBTASKS") == "0":
+        return
+    from .services.webtask_seed import ensure_builtin_webtasks
+
+    db = SessionLocal()
+    try:
+        ensure_builtin_webtasks(db)
+    except Exception:  # noqa: BLE001 种子失败不阻塞启动
+        logger.exception("内置 Web 任务种子入库失败")
+    finally:
+        db.close()
 
 
 def _recover_orphan_downloads():
@@ -113,6 +143,11 @@ app.add_middleware(
 for prefix, router in ROUTE_TABLE:
     app.include_router(router, prefix=prefix)
 
+for prefix, router in app_ws_routes:
+    app.include_router(router, prefix=prefix) if prefix else app.include_router(router)
+
+app.include_router(webenv_routes.router, prefix=WEBENV_MOUNT_PREFIX)
+
 
 @app.get("/api/health")
 def health():
@@ -156,7 +191,8 @@ if config.FRONTEND_DIST_DIR.is_dir():
         async def get_response(self, path: str, scope):
             # Windows 下 Starlette 传入的路径分隔符可能是反斜杠，归一化后再判断
             normalized = path.replace("\\", "/")
-            fallback = not normalized.startswith("api/")
+            # api/ 与 webenv/ 开头的路径不回退（保持 404，避免接口/环境页错误被 SPA HTML 掩盖）
+            fallback = not (normalized.startswith("api/") or normalized.startswith("webenv/"))
             try:
                 response = await super().get_response(path, scope)
             except StarletteHTTPException as exc:

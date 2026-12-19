@@ -83,5 +83,10 @@ def _ensure_schema_upgrades(target_engine=None):
         if columns and "tags" not in columns:
             conn.execute(text("ALTER TABLE questions ADD COLUMN tags TEXT"))
             logger.info("已迁移: questions 表补充 tags 列")
+        # 迭代升级：case_runs 补充 error_class 错误分类列（旧数据回填 none）
+        case_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(case_runs)"))}
+        if case_columns and "error_class" not in case_columns:
+            conn.execute(text("ALTER TABLE case_runs ADD COLUMN error_class TEXT NOT NULL DEFAULT 'none'"))
+            logger.info("已迁移: case_runs 表补充 error_class 列")
         for name, ddl in _EXTRA_INDEXES:
             conn.execute(text(ddl))

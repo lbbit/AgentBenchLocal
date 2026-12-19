@@ -3,12 +3,15 @@
  * - 任务多选（GET /api/tasks，completed 优先展示）→ GET /api/reports/compare?task_ids=
  *   → 分组柱状图（成功率/客观分/裁判均分/综合分）+ 裁判三维雷达图 + 排名表（奖牌）
  *   + 分类/难度得分对比表；
- * - 单任务详情：下拉切换 → GET /api/tasks/{id}/report（指标表 + 下钻 + 导出按钮）。
+ * - 单任务详情：下拉切换 → GET /api/tasks/{id}/report（指标表 + 下钻 + 导出按钮）
+ *   + Web 任务画面对比（关键步骤截图 / 最终效果对比，非 Web 任务静默隐藏）。
+ * - 支持 ?task=<id> 深链：直接定位单任务报告（任务列表「报告」按钮跳转入口）。
  *
  * 已知限制：若后端未部署报告接口（404），页面会展示明确提示而非笼统报错。
  */
 import { BarChart3, Check, Info, ServerOff } from "lucide-react"
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useSearchParams } from "react-router-dom"
 
 import { ApiError } from "@/api/client"
 import { getCompareReport, listTasks } from "@/api/endpoints"
@@ -19,6 +22,7 @@ import { CompareBarChart, JudgeRadarChart } from "@/components/reports/CompareCh
 import { ModelTrendCard } from "@/components/reports/ModelTrendCard"
 import { RankingTable, ScoreBreakdownTable, type RankingRow } from "@/components/reports/ReportTables"
 import { TaskReportPanel } from "@/components/reports/TaskReportPanel"
+import { TaskWebFramesCard } from "@/components/reports/TaskWebFramesCard"
 import { TaskStatusBadge } from "@/components/tasks/taskMeta"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -75,6 +79,14 @@ export default function ReportsPage() {
   /** 单任务报告下拉选择 */
   const [singleTaskId, setSingleTaskId] = useState<string>("")
 
+  /** ?task= 深链参数（仅首次加载任务列表时消费一次） */
+  const [searchParams, setSearchParams] = useSearchParams()
+  const initialTaskParamRef = useRef<number | null>(null)
+  if (initialTaskParamRef.current === null) {
+    const parsed = Number(searchParams.get("task"))
+    initialTaskParamRef.current = Number.isInteger(parsed) && parsed > 0 ? parsed : 0
+  }
+
   // 任务列表：completed 优先排序
   const loadTasks = useCallback(async () => {
     setTasksLoading(true)
@@ -84,11 +96,14 @@ export default function ReportsPage() {
       const result = await listTasks({ page: 1, page_size: TASK_FETCH_SIZE })
       const sorted = sortTasks(result.items)
       setTasks(sorted)
-      // 默认选中第一个 completed 任务（如有）
-      const firstCompleted = sorted.find(task => task.status === "completed")
-      if (firstCompleted) {
-        setSelectedIds([firstCompleted.id])
-        setSingleTaskId(String(firstCompleted.id))
+      // 默认选中：?task= 深链优先，否则第一个 completed 任务（如有）
+      const paramId = initialTaskParamRef.current ?? 0
+      const initialId = sorted.some(task => task.id === paramId)
+        ? paramId
+        : sorted.find(task => task.status === "completed")?.id
+      if (initialId) {
+        setSelectedIds([initialId])
+        setSingleTaskId(String(initialId))
       }
     } catch (err) {
       if (isNotFound(err)) {
@@ -145,6 +160,24 @@ export default function ReportsPage() {
       prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]
     )
   }
+
+  // 单任务选择同步到地址栏（?task=<id>，replace 不产生历史记录）
+  useEffect(() => {
+    if (singleTaskId === "") {
+      return
+    }
+    setSearchParams(
+      prev => {
+        if (prev.get("task") === singleTaskId) {
+          return prev
+        }
+        const next = new URLSearchParams(prev)
+        next.set("task", singleTaskId)
+        return next
+      },
+      { replace: true }
+    )
+  }, [singleTaskId, setSearchParams])
 
   /** 排名行：全部「任务×模型」按 final_score 降序 */
   const rankingRows: RankingRow[] = useMemo(() => {
@@ -328,10 +361,14 @@ export default function ReportsPage() {
           {singleTaskId === "" ? (
             <p className="py-8 text-center text-sm text-muted-foreground">请选择一个任务查看报告。</p>
           ) : (
-            <TaskReportPanel
-              taskId={Number(singleTaskId)}
-              taskName={tasks.find(task => task.id === Number(singleTaskId))?.name}
-            />
+            <div className="space-y-4">
+              <TaskReportPanel
+                taskId={Number(singleTaskId)}
+                taskName={tasks.find(task => task.id === Number(singleTaskId))?.name}
+              />
+              {/* Web 任务画面对比：非 Web 任务（无截图帧）整卡静默隐藏 */}
+              <TaskWebFramesCard taskId={Number(singleTaskId)} />
+            </div>
           )}
         </CardContent>
       </Card>

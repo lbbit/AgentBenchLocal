@@ -30,7 +30,18 @@ DEFAULT_PAGE_SIZE = 20
 MAX_PAGE_SIZE = 200
 
 # 应用版本（/api/health 返回）
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
+
+# Web Agent 引擎访问本服务的基础 URL（webenv 环境页面挂载在本服务上）。
+# start.bat / start-dev.bat 会设置 AB_PORT 与启动端口一致；反向代理部署时
+# 可用 AB_PUBLIC_BASE_URL 覆盖为对外地址。
+PUBLIC_BASE_URL = os.environ.get("AB_PUBLIC_BASE_URL") or (
+    f"http://127.0.0.1:{os.environ.get('AB_PORT', '8000')}"
+)
+
+# Agent 用例工作区根目录（每用例独立子目录：截图帧/产物文件）
+WORKSPACES_DIR = DATA_DIR / "workspaces"
+WORKSPACES_DIR.mkdir(parents=True, exist_ok=True)
 
 # 前端构建产物目录（存在时由 main.py 挂载静态资源）
 FRONTEND_DIST_DIR = BASE_DIR.parent / "frontend" / "dist"

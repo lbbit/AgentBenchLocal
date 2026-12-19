@@ -20,6 +20,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "mem_pause_threshold": 85,
     "default_judge_model_id": None,
     "poll_interval": 2,
+    # AI 原生：主控模型（model_configs.id）与任务失败自动自愈开关
+    "master_model_id": None,
+    "ai_self_heal": True,
 }
 
 # 设置项取值约束：(类型或类型元组, 最小值, 最大值)；None 表示不限制
@@ -29,6 +32,8 @@ _SETTING_CONSTRAINTS = {
     "mem_pause_threshold": ((int, float), 1, 100),
     "default_judge_model_id": (int, None, None),
     "poll_interval": ((int, float), 0.05, 60),
+    "master_model_id": (int, None, None),
+    "ai_self_heal": (bool, None, None),
 }
 
 
@@ -80,8 +85,10 @@ def set_settings(db, updates: Dict[str, Any]) -> Tuple[List[str], List[str]]:
 def _validate_value(key: str, value: Any) -> Optional[str]:
     """校验设置值类型与范围，返回错误说明（None 表示合法）。"""
     value_type, minimum, maximum = _SETTING_CONSTRAINTS[key]
-    if key == "default_judge_model_id" and value is None:
+    if key in ("default_judge_model_id", "master_model_id") and value is None:
         return None
+    if key == "ai_self_heal":
+        return None if isinstance(value, bool) else "设置项 ai_self_heal 的值类型应为布尔"
     if isinstance(value, bool) or not isinstance(value, value_type):
         type_name = value_type.__name__ if isinstance(value_type, type) else "number"
         return f"设置项 {key} 的值类型应为 {type_name}"

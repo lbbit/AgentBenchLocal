@@ -40,6 +40,14 @@ import type {
   TaskScoreItem,
   TemplateCreatePayload,
   DashboardSummary,
+  CaseDiagnostics,
+  FrameManifestItem,
+  AiChatMessage,
+  AiChatResult,
+  AiOnboarding,
+  MasterConfig,
+  WebEnvironment,
+  CrawlResult,
 } from "@/api/types"
 
 /* ============================== 健康检查 ============================== */
@@ -286,3 +294,45 @@ export const getSettings = (): Promise<SettingsMap> => http.get<SettingsMap>("/s
 /** PUT /api/settings 批量更新 {key: value, ...} */
 export const updateSettings = (payload: SettingsUpdatePayload): Promise<SettingsMap> =>
   http.put<SettingsMap>("/settings", payload)
+
+/* ========================= Web Agent 评测体系（v0.2 新增） ========================= */
+
+/** GET /api/cases/{id}/diagnostics 用例诊断三分区（任务结果/判分依据/系统日志） */
+export const getCaseDiagnostics = (caseId: number): Promise<CaseDiagnostics> =>
+  http.get<CaseDiagnostics>(`/cases/${caseId}/diagnostics`)
+
+/** GET /api/cases/{id}/frames Web 任务截图帧回放清单（非 Web 任务返回 404） */
+export const listCaseFrames = (caseId: number): Promise<FrameManifestItem[]> =>
+  http.get<FrameManifestItem[]>(`/cases/${caseId}/frames`)
+
+/** 单帧图片 URL（<img src> 直接引用；filename 来自回放清单） */
+export const caseFrameImageUrl = (caseId: number, filename: string): string =>
+  `/api/cases/${caseId}/frames/image/${encodeURIComponent(filename)}`
+
+/** WS /ws/preview/{caseId} 实时预览推流地址（原生 WebSocket 使用） */
+export const previewWsUrl = (caseId: number): string =>
+  `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/preview/${caseId}`
+
+/** POST /api/ai/chat AI 助手对话（Function Calling 驱动平台能力） */
+export const aiChat = (messages: AiChatMessage[], context?: Record<string, unknown>): Promise<AiChatResult> =>
+  http.post<AiChatResult>("/ai/chat", { messages, context: context ?? null })
+
+/** GET /api/ai/onboarding 新用户引导状态 */
+export const getAiOnboarding = (): Promise<AiOnboarding> => http.get<AiOnboarding>("/ai/onboarding")
+
+/** GET /api/ai/master 主控模型配置读取 */
+export const getMasterConfig = (): Promise<MasterConfig> => http.get<MasterConfig>("/ai/master")
+
+/** POST /api/ai/master 更新主控模型配置（master_model_id / ai_self_heal） */
+export const updateMasterConfig = (payload: {
+  master_model_id?: number | null
+  ai_self_heal?: boolean
+}): Promise<{ updated: number }> => http.post<{ updated: number }>("/ai/master", payload)
+
+/** GET /api/webtasks/environments 本地 Web 任务环境清单 */
+export const listWebEnvironments = (): Promise<WebEnvironment[]> =>
+  http.get<WebEnvironment[]>("/webtasks/environments")
+
+/** POST /api/webtasks/crawl 从可信公开来源爬取收录 Web Agent 任务 */
+export const crawlWebTasks = (maxItems = 20): Promise<CrawlResult> =>
+  http.post<CrawlResult>("/webtasks/crawl", { max_items: maxItems })

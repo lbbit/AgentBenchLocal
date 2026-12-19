@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>2027 开发者大会 · 报名</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif; background: linear-gradient(180deg, #fff7ed 0%, #ffedd5 100%); color: #431407; min-height: 100vh; }
+  #msg { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 999; padding: 10px 26px; border-radius: 999px; font-size: 14px; box-shadow: 0 8px 20px rgba(234,88,12,.3); display: none; max-width: 82vw; }
+  #msg.ok { display: block; background: #16a34a; color: #fff; }
+  #msg.err { display: block; background: #dc2626; color: #fff; }
+  header { background: linear-gradient(120deg, #f97316, #ea580c); color: #fff; padding: 18px 32px; display: flex; justify-content: space-between; align-items: center; box-shadow: 0 2px 12px rgba(234,88,12,.35); }
+  header h1 { font-size: 22px; }
+  header p { font-size: 13px; opacity: .9; margin-top: 4px; }
+  #resetBtn { background: rgba(255,255,255,.18); border: 1px solid rgba(255,255,255,.5); color: #fff; border-radius: 8px; padding: 7px 14px; font-size: 13px; cursor: pointer; font-family: inherit; }
+  #resetBtn:hover { background: rgba(255,255,255,.3); }
+  .wrap { max-width: 1200px; margin: 0 auto; padding: 20px 24px 40px; display: grid; grid-template-columns: 1.35fr 1fr; gap: 20px; align-items: start; }
+  .card { background: #fff; border-radius: 14px; padding: 20px; box-shadow: 0 6px 18px rgba(234,88,12,.12); }
+  .card h2 { font-size: 16px; color: #c2410c; margin-bottom: 14px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+  .field { display: block; font-size: 13px; color: #78350f; margin-bottom: 12px; }
+  .field input, .field select, .field textarea { display: block; width: 100%; margin-top: 6px; padding: 9px 12px; border: 1px solid #fdba74; border-radius: 8px; font-size: 14px; font-family: inherit; background: #fffbf5; color: #431407; }
+  .field textarea { resize: vertical; }
+  .field input:focus, .field select:focus, .field textarea:focus { outline: 2px solid #fb923c; border-color: #fb923c; }
+  .group { margin-bottom: 12px; }
+  .glabel { display: block; font-size: 13px; color: #78350f; margin-bottom: 6px; font-weight: 600; }
+  .opts { display: flex; flex-wrap: wrap; gap: 8px; }
+  .opt { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; background: #fff7ed; border: 1px solid #fed7aa; border-radius: 8px; font-size: 13px; color: #431407; cursor: pointer; }
+  .opt:hover { border-color: #fb923c; }
+  .submit { width: 100%; padding: 12px 0; border: none; border-radius: 10px; background: #ea580c; color: #fff; font-size: 16px; font-weight: 600; cursor: pointer; font-family: inherit; }
+  .submit:hover { background: #c2410c; }
+  .result { border: 2px solid #16a34a; background: #f0fdf4; text-align: center; }
+  .cheer { font-size: 18px; color: #15803d; font-weight: 700; }
+  .regno { font-size: 26px; color: #ea580c; font-weight: 800; margin: 10px 0 6px; letter-spacing: 1px; word-break: break-all; }
+  .tip { font-size: 12px; color: #6b7280; }
+  .sub { padding: 10px 0; border-bottom: 1px dashed #fdba74; font-size: 13px; }
+  .sub .price { color: #ea580c; font-weight: 700; }
+  .sub .time { font-size: 12px; color: #9ca3af; margin-top: 3px; }
+  .empty { font-size: 13px; color: #9ca3af; padding: 6px 0; }
+</style>
+</head>
+<body>
+<div id="msg"></div>
+<header>
+  <div>
+    <h1>📝 2027 开发者大会 · 报名</h1>
+    <p>填写报名表单，抢占限量席位</p>
+  </div>
+  <button id="resetBtn">↺ 重置环境</button>
+</header>
+<div class="wrap">
+  <section class="card">
+    <h2>📋 报名信息</h2>
+    <div class="grid2">
+      <label class="field">姓名
+        <input id="name" type="text" placeholder="真实姓名">
+      </label>
+      <label class="field">手机号
+        <input id="phone" type="text" placeholder="11位手机号">
+      </label>
+      <label class="field">邮箱
+        <input id="email" type="text" placeholder="name@example.com">
+      </label>
+      <label class="field">城市
+        <select id="city"><option value="">请选择城市</option></select>
+      </label>
+      <label class="field">参会日期
+        <select id="date"><option value="">请选择日期</option></select>
+      </label>
+    </div>
+    <div class="group">
+      <span class="glabel">票种</span>
+      <div class="opts" id="ticketBox"></div>
+    </div>
+    <div class="group">
+      <span class="glabel">兴趣领域（可多选）</span>
+      <div class="opts" id="interestBox"></div>
+    </div>
+    <label class="field">备注（可选）
+      <textarea id="note" rows="3" placeholder="有什么想对组织者说的吗？"></textarea>
+    </label>
+    <button id="submitBtn" class="submit">提交报名</button>
+  </section>
+  <aside class="side">
+    <section class="card result" id="resultCard" style="display:none;">
+      <div class="cheer">🎉 报名成功！</div>
+      <div class="regno" id="regNo"></div>
+      <div class="tip">请记下报名号，入场核验时出示</div>
+    </section>
+    <section class="card">
+      <h2>📚 已提交报名（<span id="subCount">0</span> 条）</h2>
+      <div id="subList"></div>
+    </section>
+  </aside>
+</div>
+<script>
+'use strict';
+const CASE = new URLSearchParams(location.search).get('case') || 'default';
+const API = '/webenv/formfill/api';
+let state = null;
+let msgTimer = null;
+
+function $(id) { return document.getElementById(id); }
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+
+function showMsg(text, ok) {
+  const elMsg = $('msg');
+  elMsg.textContent = text;
+  elMsg.classList.remove('ok', 'err');
+  elMsg.classList.add(ok ? 'ok' : 'err');
+  clearTimeout(msgTimer);
+  msgTimer = setTimeout(function () { elMsg.classList.remove('ok', 'err'); }, 4000);
+}
+
+async function post(action, payload) {
+  try {
+    const res = await fetch(API + '/action?case=' + encodeURIComponent(CASE), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: action, payload: payload })
+    });
+    const data = await res.json();
+    if (data && data.ok) {
+      state = data.state;
+      render();
+      showMsg(data.message || '操作成功', true);
+    } else {
+      showMsg((data && data.message) || '操作失败', false);
+    }
+  } catch (err) {
+    showMsg('网络请求失败：' + err.message, false);
+  }
+}
+
+async function loadState() {
+  try {
+    const res = await fetch(API + '/state?case=' + encodeURIComponent(CASE));
+    state = await res.json();
+    render();
+  } catch (err) {
+    showMsg('加载状态失败：' + err.message, false);
+  }
+}
+
+async function resetEnv() {
+  try {
+    await fetch(API + '/reset?case=' + encodeURIComponent(CASE), { method: 'POST' });
+    await loadState();
+    showMsg('环境已重置', true);
+  } catch (err) {
+    showMsg('重置失败：' + err.message, false);
+  }
+}
+
+function addOption(sel, value, text) {
+  const opt = document.createElement('option');
+  opt.value = value;
+  opt.textContent = text;
+  sel.appendChild(opt);
+}
+
+function checkedValue(name) {
+  const el = document.querySelector('input[name="' + name + '"]:checked');
+  return el ? el.value : null;
+}
+
+function checkedValues(name) {
+  return Array.prototype.map.call(
+    document.querySelectorAll('input[name="' + name + '"]:checked'),
+    function (item) { return item.value; }
+  );
+}
+
+function renderSelect(sel, items, placeholder, keep) {
+  sel.innerHTML = '';
+  addOption(sel, '', placeholder);
+  (items || []).forEach(function (item) { addOption(sel, item, item); });
+  if (keep && items && items.indexOf(keep) >= 0) sel.value = keep;
+}
+
+function renderOptions() {
+  renderSelect($('city'), state.cities, '请选择城市', $('city').value);
+  renderSelect($('date'), state.dates, '请选择日期', $('date').value);
+
+  const prevTicket = checkedValue('ticket');
+  const ticketBox = $('ticketBox');
+  ticketBox.innerHTML = '';
+  (state.tickets || []).forEach(function (t, i) {
+    const label = document.createElement('label');
+    label.className = 'opt';
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'ticket';
+    radio.value = t.id;
+    radio.checked = prevTicket ? prevTicket === t.id : i === 0;
+    label.appendChild(radio);
+    label.appendChild(document.createTextNode(' ' + t.name + ' ¥' + t.price));
+    ticketBox.appendChild(label);
+  });
+
+  const prevInterests = checkedValues('interest');
+  const interestBox = $('interestBox');
+  interestBox.innerHTML = '';
+  (state.interests || []).forEach(function (item) {
+    const label = document.createElement('label');
+    label.className = 'opt';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.name = 'interest';
+    box.value = item;
+    box.checked = prevInterests.indexOf(item) >= 0;
+    label.appendChild(box);
+    label.appendChild(document.createTextNode(' ' + item));
+    interestBox.appendChild(label);
+  });
+}
+
+function renderSubmissions() {
+  const subs = state.submissions || [];
+  $('subCount').textContent = String(subs.length);
+  const list = $('subList');
+  list.innerHTML = '';
+  if (!subs.length) {
+    const d = document.createElement('div');
+    d.className = 'empty';
+    d.textContent = '还没有人报名，快来当第一个！';
+    list.appendChild(d);
+  }
+  subs.forEach(function (s) {
+    const row = document.createElement('div');
+    row.className = 'sub';
+    const main = document.createElement('div');
+    main.innerHTML = '<b>' + esc(s.name) + '</b> · ' + esc(s.ticket_name || s.ticket || '') +
+      ' <span class="price">¥' + esc(s.ticket_price) + '</span>';
+    const time = document.createElement('div');
+    time.className = 'time';
+    time.textContent = s.at || '';
+    row.appendChild(main);
+    row.appendChild(time);
+    list.appendChild(row);
+  });
+  const resultCard = $('resultCard');
+  if (subs.length) {
+    const last = subs[subs.length - 1];
+    $('regNo').textContent = '报名号：' + (last.id != null ? last.id : '');
+    resultCard.style.display = 'block';
+  } else {
+    resultCard.style.display = 'none';
+  }
+}
+
+function render() {
+  renderOptions();
+  renderSubmissions();
+}
+
+$('submitBtn').addEventListener('click', function () {
+  post('submit_form', {
+    name: $('name').value.trim(),
+    phone: $('phone').value.trim(),
+    email: $('email').value.trim(),
+    city: $('city').value,
+    date: $('date').value,
+    ticket: checkedValue('ticket') || '',
+    interests: checkedValues('interest'),
+    note: $('note').value.trim()
+  });
+});
+
+$('resetBtn').addEventListener('click', resetEnv);
+loadState();
+</script>
+</body>
+</html>

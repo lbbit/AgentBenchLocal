@@ -1,0 +1,643 @@
+"""AI 主控助手（ai_assistant.py）——工具自带的「AI 大脑」。
+
+主控模型（系统设置 master_model_id，OpenAI 兼容）作为智能中枢，通过
+Function Calling 直接驱动平台能力（进程内调用服务层，不走 HTTP）：
+
+- create_eval_task      一句话创建评测任务（选模型/选题库范围/并发/温度）并启动
+- list_models           查看已配置模型
+- list_tasks            查看任务列表与进度
+- get_task_report       解析任务报告（按模型聚合成功率/得分/耗时/token）
+- search_questions      检索题库
+- crawl_webtasks        从互联网爬取收录 Web 任务
+- generate_webtasks     AI 生成自定义 Web 任务（含客观校验点）并入库
+- retry_failed_cases    故障自愈：重置失败用例重新调度
+- pause_task/resume_task 暂停/恢复任务
+- score_case_subjectively 主观评分（执行过程/操作合理性/最终效果）
+
+chat() 返回 {reply, tool_trace}；工具异常转为工具结果写回（模型可自纠），
+LLM 异常向上抛 LLMError（API 层转可读错误）。
+"""
+import hashlib
+import json
+import logging
+import re
+from typing import List, Optional
+
+from sqlalchemy import func, or_
+
+from ..models import CaseRun, EvalTask, ModelConfig, Question, Score
+from . import llm_client, scorer
+from .settings_store import get_setting
+
+logger = logging.getLogger("agentbench.ai")
+
+MAX_TOOL_ROUNDS = 8
+MAX_SEARCH_RESULTS = 10
+
+AI_ERROR = "AI_NOT_CONFIGURED"
+
+SYSTEM_PROMPT_TEMPLATE = """你是「AgentBench Local」本地大模型评测平台的内置 AI 助手，帮助用户用自然语言完成评测工作。
+
+## 当前上下文
+{context}
+
+## 你的能力（通过工具调用）
+- 创建评测任务：确认模型名后调用 create_eval_task（模型名必须来自 list_models 的结果，不要编造）
+- 解析报告：调用 get_task_report 后用中文总结各模型优缺点与调参建议
+- 管理题库：search_questions 检索 / crawl_webtasks 爬取收录 / generate_webtasks 生成自定义 Web 任务
+- 故障自愈：任务失败时先 get_task_report 看失败分布，再 retry_failed_cases 重置失败用例
+- 主观评分：score_case_subjectively 对单个用例的执行过程打主观分
+
+## 行为准则
+1. 需要数据时先调工具查询，不要凭空编造任务 ID、模型名或数字；
+2. 创建任务前若用户没说清模型/题库，先调 list_models / search_questions 确认再执行；用户点名具体题目（如"雨夜便利店"）时，create_eval_task 必须传 question_keyword=该题名关键词，确保选中的就是用户要的那道题；
+3. 回复用简体中文，简洁、结构化（要点式），给出可执行的下一步建议；
+4. 报告解读要具体：引用成功率、得分、耗时、token 等数字，指出强弱项与改进建议。
+"""
+
+GENERATE_WEBTASK_PROMPT = """你是 Web 任务设计专家。请为本地 Web Agent 评测环境设计 {count} 个「{topic}」主题的测试任务。
+
+## 可用环境（env 必须是以下之一）
+{env_docs}
+
+## 可用客观校验类型（goal_checks）
+- order_placed: 订单校验，参数 contains_products(别名组数组)/max_total/min_total/coupon_used/member_discount/quantity_of{{product_keyword,qty}}
+- form_submission: 表单提交校验，参数 expected {{字段: 期望值}}（formfill 字段: name/phone/email/city/date/ticket/interests/note）
+- answer_submission: 问答提交校验，参数 expected {{q1/q2/q3: 数字答案}}（仅 inforetrieval）
+- file_exists/file_contains/file_min_length/file_has_media: 工作台文件校验（仅 pelican，filename=index.html，file_contains 参数 any_of 别名组数组）
+
+## 输出格式
+严格输出 JSON 数组（不要 markdown 代码块以外的任何文字），每项：
+{{"title": "任务名", "difficulty": "easy|medium|hard", "content": "给 Agent 的完整任务指令（具体、可执行、含全部必要参数如手机号/商品名/预算）", "env": "环境id", "goal_checks": [{{"type": "...", "name": "校验名", ...参数}}], "max_steps": 15, "tags": ["标签"]}}
+
+要求：任务指令必须与所选环境能力匹配；goal_checks 必须能在环境中客观验证；中文。"""
+
+
+# ---------------------------------------------------------------------------
+# 主控模型
+# ---------------------------------------------------------------------------
+
+def get_master_model(db) -> Optional[ModelConfig]:
+    """读取系统设置中的主控模型；未配置或已停用返回 None。"""
+    master_id = get_setting(db, "master_model_id")
+    if master_id is None:
+        return None
+    model = db.get(ModelConfig, int(master_id))
+    if model is None or not model.enabled:
+        return None
+    return model
+
+
+# ---------------------------------------------------------------------------
+# 对话入口
+# ---------------------------------------------------------------------------
+
+def chat(db, messages: List[dict], context: Optional[dict] = None) -> dict:
+    """AI 助手对话主循环（Function Calling）。返回 {reply, tool_trace}。"""
+    master = get_master_model(db)
+    if master is None:
+        raise LLMClientConfigError("尚未配置主控模型：请到「系统设置 → AI 主控模型」选择一个已启用的模型")
+
+    context_text = _build_context_text(db, context)
+    conversation: List[dict] = [{"role": "system", "content": SYSTEM_PROMPT_TEMPLATE.format(context=context_text)}]
+    conversation.extend(_sanitize_messages(messages))
+
+    tool_trace: List[dict] = []
+    for _ in range(MAX_TOOL_ROUNDS):
+        response = llm_client.chat(master, conversation, tools=AI_TOOLS)
+        tool_calls = response.get("tool_calls") or []
+        if not tool_calls:
+            return {"reply": (response.get("content") or "").strip(), "tool_trace": tool_trace}
+        conversation.append({
+            "role": "assistant",
+            "content": response.get("content"),
+            "tool_calls": tool_calls,
+        })
+        for tool_call in tool_calls:
+            name, arguments = _parse_arguments(tool_call)
+            result = _execute_tool(db, name, arguments)
+            tool_trace.append({"name": name, "arguments": arguments, "result": result})
+            conversation.append({
+                "role": "tool",
+                "tool_call_id": tool_call.get("id") or f"call_{id(tool_call)}",
+                "content": json.dumps(result, ensure_ascii=False)[:8000],
+            })
+    # 工具轮次用尽：让模型基于已有信息直接总结
+    conversation.append({"role": "user", "content": "请基于以上工具结果直接给出最终回复，不要再调用工具。"})
+    response = llm_client.chat(master, conversation)
+    return {"reply": (response.get("content") or "").strip(), "tool_trace": tool_trace}
+
+
+class LLMClientConfigError(Exception):
+    """主控模型未配置（API 层转 400 可读错误）。"""
+
+
+# ---------------------------------------------------------------------------
+# 工具实现
+# ---------------------------------------------------------------------------
+
+def _tool_create_eval_task(db, args: dict) -> dict:
+    model_names = args.get("model_names") or []
+    if isinstance(model_names, str):
+        model_names = [model_names]
+    models = _match_models(db, [str(name) for name in model_names])
+    if not models:
+        available = [f"{m.name}({m.model_id})" for m in db.query(ModelConfig).filter(ModelConfig.enabled == 1).all()]
+        return {"ok": False, "error": f"未匹配到模型，可用模型: {available}"}
+    model_ids = [model.id for model in models]
+
+    question_filter: dict = {}
+    if args.get("dataset"):
+        question_filter["datasets"] = [str(args["dataset"])]
+    if args.get("category"):
+        question_filter["categories"] = [str(args["category"])]
+    if args.get("difficulty"):
+        question_filter["difficulties"] = [str(args["difficulty"])]
+    if args.get("question_keyword"):
+        # 用户点名具体任务（如"雨夜便利店"）时按标题/内容关键词精确选题，
+        # 避免只用 limit=1 误取数据集第一题
+        question_filter["keyword"] = str(args["question_keyword"]).strip()
+    if args.get("limit"):
+        question_filter["limit"] = max(1, min(int(args["limit"]), 200))
+    if args.get("question_ids"):
+        question_filter["question_ids"] = [int(qid) for qid in args["question_ids"]]
+
+    questions, error = _query_questions(db, question_filter)
+    if error:
+        return {"ok": False, "error": error}
+    if not questions:
+        return {"ok": False, "error": f"没有匹配的题目: {question_filter}"}
+
+    name = str(args.get("name") or f"AI任务-{models[0].name}等{len(models)}模型-{len(questions)}题")
+    agent_config = {}
+    if args.get("max_steps"):
+        agent_config["max_steps"] = max(1, min(int(args["max_steps"]), 64))
+    task = EvalTask(
+        name=name[:100],
+        model_ids=json.dumps(model_ids),
+        question_filter=json.dumps(question_filter, ensure_ascii=False),
+        judge_model_id=args.get("judge_model_id"),
+        concurrency=max(1, min(int(args.get("concurrency") or 4), 16)),
+        max_retries=max(0, min(int(args.get("max_retries") or 2), 5)),
+        agent_config=json.dumps(agent_config, ensure_ascii=False) if agent_config else None,
+        status="pending",
+        total_cases=len(questions) * len(models),
+    )
+    db.add(task)
+    db.flush()
+    cases = []
+    for question in questions:
+        for model in models:
+            cases.append(CaseRun(task_id=task.id, question_id=question.id,
+                                 model_config_id=model.id, status="pending"))
+    db.add_all(cases)
+    db.commit()
+
+    started = False
+    if args.get("start", True):
+        from . import scheduler as scheduler_module
+
+        task.status = "running"
+        task.started_at = task.started_at or __import__("datetime").datetime.now()
+        db.commit()
+        scheduler_module.scheduler.wake()
+        started = True
+    return {
+        "ok": True,
+        "task_id": task.id,
+        "name": task.name,
+        "models": [model.name for model in models],
+        "questions": len(questions),
+        "total_cases": task.total_cases,
+        "started": started,
+    }
+
+
+def _tool_list_models(db, args: dict) -> dict:
+    rows = db.query(ModelConfig).order_by(ModelConfig.id).all()
+    return {"ok": True, "models": [
+        {"id": m.id, "name": m.name, "model_id": m.model_id, "enabled": bool(m.enabled),
+         "status": m.status, "concurrency": m.concurrency}
+        for m in rows
+    ]}
+
+
+def _tool_list_tasks(db, args: dict) -> dict:
+    query = db.query(EvalTask).order_by(EvalTask.id.desc())
+    if args.get("status"):
+        query = query.filter(EvalTask.status == str(args["status"]))
+    rows = query.limit(min(int(args.get("limit") or 10), 30)).all()
+    return {"ok": True, "tasks": [
+        {"id": t.id, "name": t.name, "status": t.status,
+         "total_cases": t.total_cases, "done_cases": t.done_cases, "failed_cases": t.failed_cases,
+         "created_at": str(t.created_at)}
+        for t in rows
+    ]}
+
+
+def _tool_get_task_report(db, args: dict) -> dict:
+    task_id = args.get("task_id")
+    task = db.get(EvalTask, int(task_id)) if task_id is not None else None
+    if task is None:
+        return {"ok": False, "error": f"任务不存在: {task_id}"}
+    rows = (
+        db.query(
+            CaseRun.model_config_id,
+            func.count(CaseRun.id),
+            func.sum(func.coalesce(CaseRun.is_correct, 0)),
+            func.avg(CaseRun.duration_ms),
+            func.sum(CaseRun.prompt_tokens + CaseRun.completion_tokens),
+        )
+        .filter(CaseRun.task_id == task.id, CaseRun.status.in_(("success", "failed", "timeout")))
+        .group_by(CaseRun.model_config_id)
+        .all()
+    )
+    model_names = {m.id: m.name for m in db.query(ModelConfig).all()}
+    per_model = []
+    for model_id, total, correct, avg_duration, tokens in rows:
+        final_avg = (
+            db.query(func.avg(Score.final_score))
+            .filter(Score.task_id == task.id, Score.model_config_id == model_id)
+            .scalar()
+        )
+        per_model.append({
+            "model": model_names.get(model_id, f"模型{model_id}"),
+            "cases": int(total or 0),
+            "correct": int(correct or 0),
+            "success_rate": round((correct or 0) / total, 3) if total else None,
+            "avg_final_score": round(final_avg, 2) if final_avg is not None else None,
+            "avg_duration_ms": int(avg_duration) if avg_duration else None,
+            "total_tokens": int(tokens or 0),
+        })
+    failed_samples = (
+        db.query(CaseRun)
+        .filter(CaseRun.task_id == task.id, CaseRun.status.in_(("failed", "timeout")))
+        .limit(5)
+        .all()
+    )
+    return {
+        "ok": True,
+        "task": {"id": task.id, "name": task.name, "status": task.status,
+                 "total_cases": task.total_cases, "done_cases": task.done_cases,
+                 "failed_cases": task.failed_cases},
+        "per_model": per_model,
+        "failed_samples": [
+            {"case_id": c.id, "status": c.status, "error_class": c.error_class,
+             "error": (c.error or "")[:200]}
+            for c in failed_samples
+        ],
+    }
+
+
+def _tool_search_questions(db, args: dict) -> dict:
+    query = db.query(Question)
+    if args.get("dataset"):
+        query = query.filter(Question.dataset == str(args["dataset"]))
+    if args.get("category"):
+        query = query.filter(Question.category == str(args["category"]))
+    if args.get("difficulty"):
+        query = query.filter(Question.difficulty == str(args["difficulty"]))
+    keyword = str(args.get("keyword") or "").strip()
+    if keyword:
+        like = f"%{keyword}%"
+        query = query.filter(or_(Question.title.like(like), Question.content.like(like)))
+    rows = query.order_by(Question.id).limit(min(int(args.get("limit") or MAX_SEARCH_RESULTS), 30)).all()
+    return {"ok": True, "total_matched": len(rows), "questions": [
+        {"id": q.id, "dataset": q.dataset, "category": q.category, "difficulty": q.difficulty,
+         "title": q.title or (q.content or "")[:50]}
+        for q in rows
+    ]}
+
+
+def _tool_crawl_webtasks(db, args: dict) -> dict:
+    from .webtask_crawler import crawl_webtasks
+
+    result = crawl_webtasks(db, max_items=min(int(args.get("max_items") or 20), 50))
+    return {"ok": True, **result}
+
+
+def _tool_generate_webtasks(db, args: dict) -> dict:
+    topic = str(args.get("topic") or "").strip()
+    count = max(1, min(int(args.get("count") or 3), 10))
+    if not topic:
+        return {"ok": False, "error": "缺少 topic（任务主题）"}
+    master = get_master_model(db)
+    if master is None:
+        return {"ok": False, "error": "主控模型未配置，无法生成任务"}
+
+    from .webtask_seed import BUILTIN_WEBTASKS
+    from ..webenv import ENVIRONMENT_META
+
+    env_docs = "\n".join(
+        f"- {env_id}: {meta['name']} — {meta['description']}"
+        for env_id, meta in ENVIRONMENT_META.items()
+    )
+    prompt = GENERATE_WEBTASK_PROMPT.format(count=count, topic=topic, env_docs=env_docs)
+    response = llm_client.chat(master, [{"role": "user", "content": prompt}], temperature=0.7)
+    tasks = _parse_generated_tasks(response.get("content"))
+    if not tasks:
+        return {"ok": False, "error": "模型未返回有效的任务 JSON，请重试或换用更强模型"}
+
+    inserted, errors = 0, []
+    for spec in tasks[:count]:
+        error = _validate_generated_task(spec, {t["metadata"]["env"] for t in BUILTIN_WEBTASKS})
+        if error:
+            errors.append(error)
+            continue
+        content_hash = hashlib.sha256(f"webagent-ai:{spec['content']}".encode("utf-8")).hexdigest()
+        if db.query(Question).filter(Question.content_hash == content_hash).first() is not None:
+            continue
+        metadata = {
+            "task_type": "web_agent",
+            "env": spec["env"],
+            "start_url": f"/webenv/{spec['env']}/",
+            "max_steps": int(spec.get("max_steps") or 15),
+            "time_budget_seconds": 600,
+            "subjective_dims": ["操作合理性", "路径效率", "最终效果"],
+            "goal_checks": spec.get("goal_checks") or [],
+            "generated": {"topic": topic, "model": master.name},
+        }
+        db.add(Question(
+            dataset="webagent-ai",
+            category="web_agent",
+            difficulty=spec.get("difficulty") or "medium",
+            title=spec.get("title") or topic,
+            content=spec["content"],
+            metadata_json=json.dumps(metadata, ensure_ascii=False),
+            tags=json.dumps(["AI生成", topic], ensure_ascii=False),
+            source=f"ai-generated://{master.name}",
+            content_hash=content_hash,
+        ))
+        inserted += 1
+    db.commit()
+    return {"ok": True, "inserted": inserted, "errors": errors[:5]}
+
+
+def _tool_retry_failed_cases(db, args: dict) -> dict:
+    task_id = args.get("task_id")
+    task = db.get(EvalTask, int(task_id)) if task_id is not None else None
+    if task is None:
+        return {"ok": False, "error": f"任务不存在: {task_id}"}
+    reset = (
+        db.query(CaseRun)
+        .filter(CaseRun.task_id == task.id, CaseRun.status.in_(("failed", "timeout")))
+        .update({"status": "pending", "error": None, "error_class": "none",
+                 "finished_at": None, "started_at": None}, synchronize_session=False)
+    )
+    if reset:
+        task.status = "running"
+        task.finished_at = None
+        db.commit()
+        from . import scheduler as scheduler_module
+
+        scheduler_module.scheduler.wake()
+    return {"ok": True, "reset_cases": int(reset), "task_status": task.status}
+
+
+def _tool_pause_task(db, args: dict) -> dict:
+    task = db.get(EvalTask, int(args.get("task_id") or 0))
+    if task is None:
+        return {"ok": False, "error": "任务不存在"}
+    task.status = "paused"
+    db.commit()
+    return {"ok": True, "task_id": task.id, "status": task.status}
+
+
+def _tool_resume_task(db, args: dict) -> dict:
+    task = db.get(EvalTask, int(args.get("task_id") or 0))
+    if task is None:
+        return {"ok": False, "error": "任务不存在"}
+    task.status = "running"
+    db.commit()
+    from . import scheduler as scheduler_module
+
+    scheduler_module.scheduler.wake()
+    return {"ok": True, "task_id": task.id, "status": task.status}
+
+
+def _tool_score_case_subjectively(db, args: dict) -> dict:
+    case_id = args.get("case_run_id")
+    case = db.get(CaseRun, int(case_id)) if case_id is not None else None
+    if case is None:
+        return {"ok": False, "error": f"用例不存在: {case_id}"}
+    master = get_master_model(db)
+    if master is None:
+        return {"ok": False, "error": "主控模型未配置"}
+    question = db.get(Question, case.question_id)
+    judge = scorer.judge_case(db, case, question, master)
+    if judge is None:
+        return {"ok": False, "error": "裁判评分失败（模型返回不可解析），请重试"}
+    row = db.query(Score).filter(Score.case_run_id == case.id).first()
+    if row is None:
+        objective = scorer.build_objective(case, {})
+        row = scorer._upsert_score(db, case, objective, judge, None,
+                                   scorer.compute_final_score(objective, judge, None), None)
+    else:
+        objective = scorer.parse_json_field(row.objective, None) or scorer.build_objective(case, {})
+        human = scorer.parse_json_field(row.human, None)
+        row.judge = json.dumps(judge, ensure_ascii=False)
+        row.final_score = scorer.compute_final_score(objective, judge, human)
+    db.commit()
+    return {"ok": True, "case_run_id": case.id, "judge": judge, "final_score": row.final_score}
+
+
+# ---------------------------------------------------------------------------
+# 工具 schema 注册表
+# ---------------------------------------------------------------------------
+
+def _schema(name, description, properties, required=None) -> dict:
+    return {"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties, "required": required or []},
+    }}
+
+
+AI_TOOLS = [
+    _schema("create_eval_task",
+            "创建评测任务并默认立即启动。model_names 为模型名列表（须来自 list_models）。"
+            "用户点名具体题目/任务名（如'雨夜便利店'）时必须用 question_keyword 按标题关键词选题，"
+            "不要只用 dataset+limit=1（那会取到数据集第一题而不是用户点名的题）",
+            {"name": {"type": "string"}, "model_names": {"type": "array", "items": {"type": "string"}},
+             "dataset": {"type": "string", "description": "数据集标识，如 webagent-builtin/gsm8k/humaneval"},
+             "category": {"type": "string", "description": "web_agent/code/reasoning/knowledge/agent"},
+             "difficulty": {"type": "string"},
+             "question_keyword": {"type": "string", "description": "按题目标题/内容关键词精确选题（用户点名具体任务时必用）"},
+             "question_ids": {"type": "array", "items": {"type": "integer"}, "description": "直接指定题目 ID（须来自 search_questions 结果）"},
+             "limit": {"type": "integer"},
+             "concurrency": {"type": "integer"}, "max_retries": {"type": "integer"},
+             "max_steps": {"type": "integer"}, "judge_model_id": {"type": "integer"},
+             "start": {"type": "boolean", "description": "默认 true 立即启动"}},
+            ["model_names"]),
+    _schema("list_models", "查看已配置的模型列表", {}),
+    _schema("list_tasks", "查看评测任务列表与进度", {"status": {"type": "string"}, "limit": {"type": "integer"}}),
+    _schema("get_task_report", "获取任务报告：按模型聚合成功率/得分/耗时/token 与失败样本",
+            {"task_id": {"type": "integer"}}, ["task_id"]),
+    _schema("search_questions", "检索题库题目",
+            {"keyword": {"type": "string"}, "dataset": {"type": "string"},
+             "category": {"type": "string"}, "difficulty": {"type": "string"},
+             "limit": {"type": "integer"}}),
+    _schema("crawl_webtasks", "从互联网（GitHub/WebArena 等可信源）爬取收录 Web Agent 任务",
+            {"max_items": {"type": "integer"}}),
+    _schema("generate_webtasks", "用 AI 生成自定义 Web 任务（含客观校验点）并入库",
+            {"topic": {"type": "string", "description": "任务主题，如 电商网站下单"},
+             "count": {"type": "integer"}}, ["topic"]),
+    _schema("retry_failed_cases", "故障自愈：把任务中失败/超时的用例重置为待执行并恢复调度",
+            {"task_id": {"type": "integer"}}, ["task_id"]),
+    _schema("pause_task", "暂停任务", {"task_id": {"type": "integer"}}, ["task_id"]),
+    _schema("resume_task", "恢复已暂停的任务", {"task_id": {"type": "integer"}}, ["task_id"]),
+    _schema("score_case_subjectively", "对单个用例做主观评分（完成度/操作合理性/逻辑正确性 0-10 分）",
+            {"case_run_id": {"type": "integer"}}, ["case_run_id"]),
+]
+
+_TOOL_TABLE = {
+    "create_eval_task": _tool_create_eval_task,
+    "list_models": _tool_list_models,
+    "list_tasks": _tool_list_tasks,
+    "get_task_report": _tool_get_task_report,
+    "search_questions": _tool_search_questions,
+    "crawl_webtasks": _tool_crawl_webtasks,
+    "generate_webtasks": _tool_generate_webtasks,
+    "retry_failed_cases": _tool_retry_failed_cases,
+    "pause_task": _tool_pause_task,
+    "resume_task": _tool_resume_task,
+    "score_case_subjectively": _tool_score_case_subjectively,
+}
+
+
+def _execute_tool(db, name: str, arguments: dict) -> dict:
+    handler = _TOOL_TABLE.get(name)
+    if handler is None:
+        return {"ok": False, "error": f"未知工具: {name}"}
+    try:
+        return handler(db, arguments or {})
+    except Exception as exc:  # noqa: BLE001 工具异常写回模型自纠
+        logger.exception("AI 工具执行失败: %s", name)
+        return {"ok": False, "error": f"工具执行异常: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# 内部工具函数
+# ---------------------------------------------------------------------------
+
+def _build_context_text(db, context: Optional[dict]) -> str:
+    lines: List[str] = []
+    context = context or {}
+    if context.get("page"):
+        lines.append(f"- 用户当前页面: {context['page']}")
+    if context.get("task_id"):
+        task = db.get(EvalTask, int(context["task_id"]))
+        if task is not None:
+            lines.append(f"- 用户正在查看任务: #{task.id} {task.name}（{task.status}，"
+                         f"{task.done_cases}/{task.total_cases} 用例完成）")
+    if context.get("case_run_id"):
+        lines.append(f"- 用户正在查看用例: #{context['case_run_id']}")
+    enabled = db.query(ModelConfig).filter(ModelConfig.enabled == 1).count()
+    webtasks = db.query(Question).filter(Question.category == "web_agent").count()
+    lines.append(f"- 平台现状: 已启用模型 {enabled} 个；Web Agent 任务题 {webtasks} 道")
+    return "\n".join(lines) if lines else "-（无特定上下文）"
+
+
+def _sanitize_messages(messages: List[dict]) -> List[dict]:
+    cleaned: List[dict] = []
+    for message in messages or []:
+        role = message.get("role")
+        content = message.get("content")
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            cleaned.append({"role": role, "content": content.strip()[:6000]})
+    return cleaned[-20:]
+
+
+def _parse_arguments(tool_call: dict) -> tuple:
+    function = tool_call.get("function") or {}
+    name = function.get("name") or "unknown"
+    raw = function.get("arguments")
+    if isinstance(raw, dict):
+        return name, raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return name, parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return name, {}
+    return name, {}
+
+
+def _match_models(db, names: List[str]) -> List[ModelConfig]:
+    """按名称/模型ID模糊匹配已启用模型（大小写不敏感，支持包含匹配）。"""
+    matched: List[ModelConfig] = []
+    seen = set()
+    all_models = db.query(ModelConfig).filter(ModelConfig.enabled == 1).all()
+    for name in names:
+        needle = name.strip().lower()
+        if not needle:
+            continue
+        for model in all_models:
+            if model.id in seen:
+                continue
+            haystack = f"{model.name} {model.model_id}".lower()
+            if needle in haystack or haystack in needle:
+                matched.append(model)
+                seen.add(model.id)
+    return matched
+
+
+def _query_questions(db, question_filter: dict):
+    """与 api/tasks._query_questions 相同的过滤语义（AI 工具进程内复用）。"""
+    from .. import config as app_config
+
+    question_filter = question_filter or {}
+    query = db.query(Question)
+    datasets = question_filter.get("datasets") or []
+    categories = question_filter.get("categories") or []
+    difficulties = question_filter.get("difficulties") or []
+    question_ids = question_filter.get("question_ids") or []
+    keyword = str(question_filter.get("keyword") or "").strip()
+    if datasets:
+        query = query.filter(Question.dataset.in_(datasets))
+    if categories:
+        query = query.filter(Question.category.in_(categories))
+    if difficulties:
+        query = query.filter(Question.difficulty.in_(difficulties))
+    if question_ids:
+        query = query.filter(Question.id.in_(question_ids))
+    if keyword:
+        like = f"%{keyword}%"
+        query = query.filter(or_(Question.title.ilike(like), Question.content.ilike(like)))
+    query = query.order_by(Question.id)
+    limit = question_filter.get("limit")
+    if isinstance(limit, int) and limit > 0:
+        query = query.limit(min(limit, app_config.MAX_PAGE_SIZE))
+    return query.all(), None
+
+
+def _parse_generated_tasks(text: Optional[str]) -> List[dict]:
+    """从模型回复解析任务 JSON 数组（容忍 markdown 围栏与前后杂文）。"""
+    if not text:
+        return []
+    fenced = re.search(r"```(?:json)?\s*(\[.*?\])\s*```", text, re.DOTALL)
+    candidate = fenced.group(1) if fenced else text
+    start = candidate.find("[")
+    end = candidate.rfind("]")
+    if start < 0 or end <= start:
+        return []
+    try:
+        parsed = json.loads(candidate[start:end + 1])
+    except ValueError:
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
+def _validate_generated_task(spec: dict, known_envs: set) -> Optional[str]:
+    """校验 AI 生成的任务结构；返回错误说明或 None。"""
+    if not isinstance(spec, dict):
+        return "任务项不是对象"
+    content = str(spec.get("content") or "").strip()
+    if len(content) < 20:
+        return "任务指令过短"
+    env = str(spec.get("env") or "").strip()
+    if env not in known_envs:
+        return f"未知环境: {env}"
+    checks = spec.get("goal_checks")
+    if checks is not None and not isinstance(checks, list):
+        return "goal_checks 必须是数组"
+    return None

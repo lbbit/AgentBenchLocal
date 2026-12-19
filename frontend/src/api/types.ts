@@ -324,6 +324,8 @@ export interface CaseRun {
   completion_tokens?: number | null
   tool_call_count?: number | null
   error?: string | null
+  /** 错误来源分类：none=无 system=系统异常 network=网络异常 tool=工具异常（判分解耦） */
+  error_class?: "none" | "system" | "network" | "tool" | null
   /** 完整消息历史（回放用，JSON 数组） */
   transcript?: unknown[] | string | null
   created_at?: string | null
@@ -331,6 +333,104 @@ export interface CaseRun {
   finished_at?: string | null
   /** 仅 GET /api/tasks/{id}/cases 列表返回：题目标题（后端批量联表附带） */
   question_title?: string | null
+}
+
+/* ========================= Web Agent 评测体系（v0.2 新增） ========================= */
+
+/** GET /api/cases/{id}/diagnostics 三分区诊断：任务结果 / 判分依据 / 系统日志 */
+export interface CaseDiagnostics {
+  result: {
+    status: CaseStatus
+    error_class: "none" | "system" | "network" | "tool"
+    /** 通过 / 未通过 / 无法判分 / 未执行完成 / 未执行 */
+    result_label: string
+    /** success | danger | warning | muted（标签配色用） */
+    result_level: "success" | "danger" | "warning" | "muted"
+    is_correct?: 0 | 1 | null
+    final_answer?: string | null
+    attempt: number
+    duration_ms?: number | null
+    error?: string | null
+  }
+  /** 打分记录（可能为 null：尚未打分） */
+  scoring: {
+    objective?: Record<string, unknown> | null
+    judge?: Record<string, unknown> | null
+    human?: Record<string, unknown> | null
+    final_score?: number | null
+  } | null
+  /** 客观判分结论文本（step_logs 中「客观判分」行） */
+  grade_detail?: string | null
+  system_logs: {
+    /** type=error/system 的步骤 */
+    error_steps: StepLog[]
+    /** 工具执行出错的观察步骤 */
+    tool_error_steps: StepLog[]
+    error_class: "none" | "system" | "network" | "tool"
+    has_system_error: boolean
+  }
+}
+
+/** GET /api/cases/{id}/frames 回放清单条目（frames.json） */
+export interface FrameManifestItem {
+  /** 帧序号（从 1 开始） */
+  index: number
+  ts: number
+  step: number
+  url?: string | null
+  title?: string | null
+  action?: string | null
+  /** 帧图片文件名（step_0001.jpg），拼 /api/cases/{id}/frames/image/{filename} 取图 */
+  filename: string
+}
+
+/** POST /api/ai/chat 消息 */
+export interface AiChatMessage {
+  role: "user" | "assistant" | "system"
+  content: string
+}
+
+/** POST /api/ai/chat 响应：reply 为最终回复，tool_trace 为工具调用留痕 */
+export interface AiChatResult {
+  reply: string
+  tool_trace: Array<Record<string, unknown>>
+}
+
+/** GET /api/ai/onboarding 新用户引导 */
+export interface AiOnboarding {
+  steps: Array<{ key: string; done: boolean; title: string; detail: string }>
+  next_step: { key: string; done: boolean; title: string; detail: string } | null
+  stats: {
+    enabled_models: number
+    webtasks: number
+    total_tasks: number
+    running_tasks: number
+    master_model: string | null
+  }
+}
+
+/** GET /api/ai/master 主控模型配置 */
+export interface MasterConfig {
+  master_model_id?: number | null
+  ai_self_heal?: boolean | null
+  available_models: Array<{ id: number; name: string; model_id: string }>
+}
+
+/** GET /api/webtasks/environments 本地 Web 任务环境 */
+export interface WebEnvironment {
+  id: string
+  name: string
+  description?: string
+  scene?: string
+  [key: string]: unknown
+}
+
+/** POST /api/webtasks/crawl 爬取收录结果 */
+export interface CrawlResult {
+  inserted: number
+  skipped: number
+  failed_sources: string[]
+  notes?: string
 }
 
 /**

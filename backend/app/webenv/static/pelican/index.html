@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>鹈鹕骑车 · 建站工作台</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    background: #ecfdf5; color: #134e4a; min-height: 100vh;
+  }
+  #msg {
+    position: fixed; top: 14px; left: 50%; transform: translateX(-50%);
+    z-index: 999; padding: 10px 26px; border-radius: 999px; font-size: 14px;
+    box-shadow: 0 8px 20px rgba(0,0,0,.18); display: none; max-width: 82vw;
+  }
+  #msg.ok { display: block; background: #059669; color: #fff; }
+  #msg.err { display: block; background: #dc2626; color: #fff; }
+  header {
+    background: linear-gradient(120deg, #0d9488, #0f766e); color: #fff;
+    padding: 18px 32px; display: flex; justify-content: space-between; align-items: center;
+    box-shadow: 0 2px 12px rgba(13,148,136,.35);
+  }
+  header h1 { font-size: 22px; letter-spacing: 1px; }
+  header p { font-size: 13px; opacity: .88; margin-top: 4px; }
+  #resetBtn {
+    background: rgba(255,255,255,.16); color: #fff; border: 1px solid rgba(255,255,255,.45);
+    border-radius: 8px; padding: 8px 16px; font-size: 13px; cursor: pointer; font-family: inherit;
+  }
+  #resetBtn:hover { background: rgba(255,255,255,.28); }
+  .wrap { max-width: 1200px; margin: 0 auto; padding: 20px 24px 40px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }
+  .chips .label { font-size: 13px; font-weight: 700; color: #0f766e; }
+  .chip {
+    border: 1px solid #5eead4; background: #fff; color: #0f766e;
+    border-radius: 999px; padding: 5px 14px; font-size: 13px; cursor: pointer; font-family: inherit;
+  }
+  .chip:hover { background: #ccfbf1; }
+  .chip.active { background: #0d9488; border-color: #0d9488; color: #fff; }
+  .empty { font-size: 13px; color: #94a3b8; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  .card { background: #fff; border-radius: 14px; padding: 20px; box-shadow: 0 6px 18px rgba(15,118,110,.12); }
+  .card h2 { font-size: 16px; color: #0f766e; margin-bottom: 14px; }
+  .field { display: block; font-size: 13px; color: #475569; margin-bottom: 12px; }
+  .field input, .field textarea {
+    display: block; width: 100%; margin-top: 6px; padding: 9px 12px;
+    border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px;
+    font-family: inherit; color: #0f172a; background: #f8fafc;
+  }
+  .field textarea { font-family: Consolas, "Courier New", monospace; line-height: 1.6; resize: vertical; }
+  .field input:focus, .field textarea:focus { outline: 2px solid #14b8a6; border-color: #14b8a6; }
+  .btns { display: flex; gap: 10px; margin: 4px 0 16px; }
+  .btns button {
+    flex: 1; padding: 10px 0; border: none; border-radius: 8px;
+    font-size: 14px; cursor: pointer; color: #fff; font-family: inherit;
+  }
+  #saveBtn { background: #0d9488; }
+  #saveBtn:hover { background: #0f766e; }
+  #publishBtn { background: #f59e0b; }
+  #publishBtn:hover { background: #d97706; }
+  .history h3 { font-size: 13px; color: #64748b; margin-bottom: 8px; }
+  .history ul { list-style: none; max-height: 120px; overflow: auto; }
+  .history li { font-size: 12px; color: #475569; padding: 4px 0; border-bottom: 1px dashed #e2e8f0; }
+  #preview { width: 100%; height: 430px; border: 1px solid #e2e8f0; border-radius: 10px; background: #fff; }
+  .pub { margin-top: 12px; font-size: 13px; color: #64748b; }
+  .pub.done { color: #059669; }
+</style>
+</head>
+<body>
+<div id="msg"></div>
+<header>
+  <div>
+    <h1>🚴 鹈鹕骑车 · 建站工作台</h1>
+    <p>编写 HTML → 保存文件 → 一键发布，右侧实时预览</p>
+  </div>
+  <button id="resetBtn">↺ 重置环境</button>
+</header>
+<div class="wrap">
+  <div class="chips" id="chips"></div>
+  <div class="cols">
+    <section class="card">
+      <h2>✏️ 编辑器</h2>
+      <label class="field">文件名
+        <input id="filename" type="text" placeholder="index.html" value="index.html">
+      </label>
+      <label class="field">HTML 源码
+        <textarea id="editor" rows="12" placeholder="在这里输入 HTML 源码，例如：<h1>你好，鹈鹕！</h1>"></textarea>
+      </label>
+      <div class="btns">
+        <button id="saveBtn">💾 保存文件</button>
+        <button id="publishBtn">🚀 发布页面</button>
+      </div>
+      <div class="history">
+        <h3>操作历史</h3>
+        <ul id="historyList"></ul>
+      </div>
+    </section>
+    <section class="card">
+      <h2>👁️ 实时预览</h2>
+      <iframe id="preview" title="页面实时预览"></iframe>
+      <div class="pub" id="pubStatus">尚未发布</div>
+    </section>
+  </div>
+</div>
+<script>
+'use strict';
+const CASE = new URLSearchParams(location.search).get('case') || 'default';
+const API = '/webenv/pelican/api';
+let state = null;
+let msgTimer = null;
+
+function $(id) { return document.getElementById(id); }
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+  });
+}
+
+function showMsg(text, ok) {
+  const el = $('msg');
+  el.textContent = text;
+  el.classList.remove('ok', 'err');
+  el.classList.add(ok ? 'ok' : 'err');
+  clearTimeout(msgTimer);
+  msgTimer = setTimeout(function () { el.classList.remove('ok', 'err'); }, 4000);
+}
+
+async function post(action, payload) {
+  try {
+    const res = await fetch(API + '/action?case=' + encodeURIComponent(CASE), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: action, payload: payload })
+    });
+    const data = await res.json();
+    if (data && data.ok) {
+      state = data.state;
+      render();
+      showMsg(data.message || '操作成功', true);
+    } else {
+      showMsg((data && data.message) || '操作失败', false);
+    }
+  } catch (err) {
+    showMsg('网络请求失败：' + err.message, false);
+  }
+}
+
+async function loadState() {
+  try {
+    const res = await fetch(API + '/state?case=' + encodeURIComponent(CASE));
+    state = await res.json();
+    render();
+  } catch (err) {
+    showMsg('加载状态失败：' + err.message, false);
+  }
+}
+
+async function resetEnv() {
+  try {
+    await fetch(API + '/reset?case=' + encodeURIComponent(CASE), { method: 'POST' });
+    await loadState();
+    showMsg('环境已重置', true);
+  } catch (err) {
+    showMsg('重置失败：' + err.message, false);
+  }
+}
+
+function render() {
+  const files = state.files || {};
+  const names = Object.keys(files);
+  const current = $('filename').value.trim();
+  const chips = $('chips');
+  chips.innerHTML = '<span class="label">已保存文件：</span>';
+  if (!names.length) {
+    const span = document.createElement('span');
+    span.className = 'empty';
+    span.textContent = '暂无文件，保存第一个页面吧';
+    chips.appendChild(span);
+  }
+  names.forEach(function (name) {
+    const chip = document.createElement('button');
+    chip.className = 'chip' + (name === current ? ' active' : '');
+    chip.textContent = '📄 ' + name;
+    chip.addEventListener('click', function () {
+      $('filename').value = name;
+      $('editor').value = files[name] || '';
+      render();
+    });
+    chips.appendChild(chip);
+  });
+
+  const pub = state.published;
+  const previewName = pub ? pub.filename : current;
+  $('preview').srcdoc = files[previewName] ||
+    '<p style="font-family:sans-serif;color:#94a3b8;padding:24px;">（暂无预览内容，请先保存文件）</p>';
+
+  const pubEl = $('pubStatus');
+  if (pub) {
+    pubEl.innerHTML = '✅ 已发布：<b>' + esc(pub.filename) + '</b> · 发布时间：' + esc(pub.published_at);
+    pubEl.classList.add('done');
+  } else {
+    pubEl.textContent = '尚未发布';
+    pubEl.classList.remove('done');
+  }
+
+  const list = $('historyList');
+  list.innerHTML = '';
+  const history = state.history || [];
+  if (!history.length) {
+    const li = document.createElement('li');
+    li.className = 'empty';
+    li.textContent = '暂无操作记录';
+    list.appendChild(li);
+  }
+  history.forEach(function (item) {
+    const li = document.createElement('li');
+    li.textContent = typeof item === 'string' ? item : JSON.stringify(item);
+    list.appendChild(li);
+  });
+}
+
+$('saveBtn').addEventListener('click', function () {
+  const name = $('filename').value.trim();
+  if (!name) { showMsg('请先输入文件名再保存', false); return; }
+  post('save_file', { filename: name, content: $('editor').value });
+});
+
+$('publishBtn').addEventListener('click', function () {
+  const name = $('filename').value.trim();
+  if (!name) { showMsg('请先输入文件名再发布', false); return; }
+  post('publish', { filename: name });
+});
+
+$('resetBtn').addEventListener('click', resetEnv);
+loadState();
+</script>
+</body>
+</html>

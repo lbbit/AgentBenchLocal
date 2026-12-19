@@ -3,7 +3,8 @@
  * 头部：任务名 / 状态徽标 / 大进度条 / 控制按钮组（与列表页共用 TaskActions）/
  *       创建-开始-结束时间 / 失败重试；非终态时 2s 轮询刷新，终态停止。
  * Tabs：
- *  a) 用例列表：状态+模型筛选、分页表格，行点击跳「步骤回放」并加载该用例；
+ *  a) 用例列表：状态+模型筛选、分页表格（含「结果」列：result_label 徽标 +
+ *     error_class 图标），行点击打开「用例详情 Dialog」（三分区 + Web 画面）；
  *  b) 步骤回放：左侧用例选择（复用 a 的数据）+ 右侧步骤时间轴（自动播放/展开折叠）；
  *  c) 实时日志：增量轮询终端（自动滚底/暂停滚动/清屏）；
  *  d) 评分面板：执行打分（use_judge 开关）+ 打分明细 + 人工复核。
@@ -18,12 +19,16 @@ import { PageHeader } from "@/components/layout/PageHeader"
 import { EmptyStateCard } from "@/components/shared/display"
 import { formatBackendDateTime } from "@/components/shared/format"
 import { Pagination } from "@/components/shared/Pagination"
+import { CaseDetailDialog } from "@/components/tasks/CaseDetailDialog"
 import { CaseReplayTab } from "@/components/tasks/CaseReplayTab"
-import { CaseTable } from "@/components/tasks/CaseTable"
+import { CaseTableWithResult } from "@/components/tasks/CaseTableWithResult"
 import { ScorePanel } from "@/components/tasks/ScorePanel"
 import { TaskActions } from "@/components/tasks/TaskActions"
 import { TaskLogConsole } from "@/components/tasks/TaskLogConsole"
 import { TaskProgress } from "@/components/tasks/TaskProgress"
+import {
+  useCaseDiagnosticsMap,
+} from "@/components/tasks/resultMeta"
 import { CaseStatusBadge, TaskStatusBadge, getCaseStatusMeta } from "@/components/tasks/taskMeta"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -87,6 +92,10 @@ export default function TaskDetailPage() {
   const [casesData, setCasesData] = useState<Page<CaseRun> | null>(null)
   const [casesLoading, setCasesLoading] = useState(true)
   const [selectedCaseId, setSelectedCaseId] = useState<number | null>(null)
+
+  /** 用例详情 Dialog（行点击打开；保留对象以便翻页后仍能展示） */
+  const [dialogCase, setDialogCase] = useState<CaseRun | null>(null)
+  const [dialogOpen, setDialogOpen] = useState(false)
 
   /** 记录上次轮询到的完成数：变化时刷新用例列表（执行中新用例落库） */
   const lastDoneRef = useRef<number | null>(null)
@@ -189,10 +198,21 @@ export default function TaskDetailPage() {
     caseLabels[item.id] = item.question_title ?? `用例 #${item.id}`
   }
 
-  /** 用例行点击 → 选中并切换到回放 Tab（handleTabChange 同步 ?tab= 到地址栏） */
+  /** 「结果」列诊断数据：批量拉取当前页用例，进度变化（done_cases）时刷新 */
+  const diagnosticsMap = useCaseDiagnosticsMap(
+    (casesData?.items ?? []).map(item => item.id),
+    task?.done_cases ?? null
+  )
+
+  /** Dialog 内用例：优先取列表中的最新数据（轮询期间状态可能已变化） */
+  const dialogCaseLive = dialogCase
+    ? casesData?.items.find(item => item.id === dialogCase.id) ?? dialogCase
+    : null
+
+  /** 用例行点击 → 打开用例详情 Dialog（三分区 + Web 画面） */
   const handleCaseClick = (caseRun: CaseRun) => {
-    setSelectedCaseId(caseRun.id)
-    handleTabChange("replay")
+    setDialogCase(caseRun)
+    setDialogOpen(true)
   }
 
   if (invalidId) {
@@ -344,14 +364,15 @@ export default function TaskDetailPage() {
                 ))}
               </SelectContent>
             </Select>
-            <span className="text-xs text-muted-foreground">点击行可进入步骤回放</span>
+            <span className="text-xs text-muted-foreground">点击行查看用例详情（结果 / 链路 / 日志 / 画面）</span>
           </div>
 
           <div className="rounded-lg border">
-            <CaseTable
+            <CaseTableWithResult
               cases={casesData?.items ?? []}
               loading={casesLoading && !casesData}
               modelNames={modelNames}
+              diagnostics={diagnosticsMap}
               onRowClick={handleCaseClick}
             />
           </div>
@@ -388,6 +409,14 @@ export default function TaskDetailPage() {
           <ScorePanel taskId={taskId} caseLabels={caseLabels} />
         </TabsContent>
       </Tabs>
+
+      {/* 用例详情 Dialog：任务结果 / 执行链路 / 系统日志 / 画面回放（Web 任务） */}
+      <CaseDetailDialog
+        open={dialogOpen}
+        onOpenChange={setDialogOpen}
+        caseRun={dialogCaseLive}
+        modelName={dialogCaseLive ? modelNames[dialogCaseLive.model_config_id] : undefined}
+      />
     </div>
   )
 }

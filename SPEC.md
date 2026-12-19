@@ -286,7 +286,7 @@ id, dataset_key, status(pending/running/success/failed), progress REAL 0-1, tota
 
 ## 7. 前端约定
 
-- 路由：/ 仪表盘、/models、/questions、/tasks、/tasks/new、/tasks/:id、/reports、/settings
+- 路由：/ 仪表盘、/models、/questions、/tasks、/tasks/new、/tasks/:id、/live-compare、/reports、/settings
 - 深色模式：html.classList 'dark' + localStorage 持久化 + 顶栏切换按钮；Tailwind darkMode:'class'
 - API 封装：client.ts 统一解包 {code,message,data}，code!=0 时 toast 错误；导出类型化 endpoints 函数
 - 轮询：任务详情页 2s 轮询 /tasks/{id} + /tasks/{id}/logs?after_id=；SSE 可选增强
@@ -305,3 +305,32 @@ id, dataset_key, status(pending/running/success/failed), progress REAL 0-1, tota
 - base_url: https://api.example.com/v1
 - models: ai1-qwen3.8-flash, hy3
 - seed.py 读取环境变量 AB_TEST_BASE_URL / AB_TEST_API_KEY 或 .env.test 写入 model_configs（表空时）。
+
+## 10. v0.2 增量契约（Web Agent / AI 助手 / LiveCompare）
+
+### 10.1 web_agent_engine（Web Agent 引擎）
+- 基于 Playwright 的浏览器 Agent 自动驾驶：默认关闭每步人工确认，启动后全程自主执行直到任务结束/超时。
+- 每个用例独立工作区：独立浏览器上下文（browser.new_context()）、独立缓存/存储、独立文件目录，任务间完全隔离。
+- 浏览器启动策略 `_launch_healthy_browser()`：系统 Edge 通道优先（channel="msedge"），启动后健康探测（打开 about:blank 验证），失败自动降级重开，规避 chrome-headless-shell 在网络服务子进程下挂死的问题。
+- 每步记录：截图（base64 存 step_logs）、动作说明、思考过程、URL 变化；供 LiveCompare 推流与报告回放。
+- 客观校验点（question.metadata.checkpoints）+ 主观评分维度（AI 主控按操作合理性/最终效果打分）双轨判定。
+
+### 10.2 ai_assistant（AI 主控助手）
+- 主控模型：settings.master_model_id 指定任意 OpenAI 兼容模型；故障自愈开关 settings.self_heal_enabled。
+- 入口 POST /api/ai/chat {message, session_id} → {reply, tool_trace}；会话历史按 session_id 存内存。
+- Function Calling 工具集（AI_TOOLS）：create_eval_task（支持 question_ids/question_keyword 精确选题——用户点名具体题目时必须用 question_keyword，禁止只用 dataset+limit=1，那会按 id 排序取到数据集第一题）、query_questions（支持 keyword LIKE title/content）、summarize_report、generate_questions、diagnose_failure（自愈重试）、subjective_score（主观评分）等。
+- 系统提示词行为准则：用户点名具体题目时必须传 question_keyword；创建任务前先查题确认存在。
+
+### 10.3 LiveCompare（多窗口实时预览）
+- 页面 /live-compare：选择任务 → 勾选运行中/待运行用例（最多 4 个）→ 2/4 格布局同屏直播。
+- 推流：后端轮询各用例最新 step_log 截图与步骤，前端 WebSocket/SSE 拉取渲染；每窗显示「直播中/连接中」状态 + Step N + 动作说明。
+- 只列 pending/running 用例；任务下拉在页面加载时快照，新建任务需刷新。
+- 统一控制：一键同时启动所选用例、全部完成后统一停止、支持重播。
+
+### 10.4 判分三分区（历史记录/详情）
+- 任务结果（success/failed）、判分依据（checker 客观 + 裁判 + 人工）、系统日志（引擎异常/网络异常/工具异常）三类状态严格分离。
+- 系统报错单独归类记录（case_run.error_class），不干扰任务结果判定；UI 中报错信息折叠展示，支持查看完整执行链路。
+
+### 10.5 Web Agent 内置题库
+- dataset=webagent-builtin，内置 5 环境：鹈鹕骑车·建站工作台、雨夜便利店·预算采购、信息检索、表单填写、商品下单。
+- 每题含：完整任务描述、目标校验规则（checkpoints）、初始环境配置；支持分类标签（难度/场景类型/所需工具/预期步数）、自定义导入导出、AI 生成与爬取收录。

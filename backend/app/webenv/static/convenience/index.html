@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>雨夜便利店</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif; background: linear-gradient(160deg, #1e1b4b 0%, #312e81 55%, #4c1d95 100%); color: #e0e7ff; min-height: 100vh; }
+  #msg { position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 999; padding: 10px 26px; border-radius: 999px; font-size: 14px; box-shadow: 0 8px 24px rgba(0,0,0,.4); display: none; max-width: 82vw; }
+  #msg.ok { display: block; background: #059669; color: #fff; }
+  #msg.err { display: block; background: #dc2626; color: #fff; }
+  header { position: relative; text-align: center; padding: 26px 20px 10px; }
+  header h1 { font-size: 26px; color: #fbcfe8; text-shadow: 0 2px 12px rgba(244,114,182,.4); }
+  header p { font-size: 13px; color: #a5b4fc; margin-top: 6px; letter-spacing: 2px; }
+  #resetBtn { position: absolute; right: 20px; top: 28px; background: rgba(255,255,255,.1); border: 1px solid rgba(199,210,254,.4); color: #c7d2fe; border-radius: 8px; padding: 7px 14px; font-size: 13px; cursor: pointer; font-family: inherit; }
+  #resetBtn:hover { background: rgba(255,255,255,.2); }
+  .wrap { max-width: 1200px; margin: 0 auto; padding: 16px 24px 40px; }
+  .card { background: rgba(255,255,255,.07); border: 1px solid rgba(165,180,252,.25); border-radius: 14px; padding: 18px; box-shadow: 0 8px 24px rgba(0,0,0,.25); }
+  .card h2 { font-size: 15px; color: #c7d2fe; margin-bottom: 12px; }
+  .member-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .member-row input { flex: 0 0 220px; padding: 9px 12px; border-radius: 8px; font-size: 14px; border: 1px solid rgba(165,180,252,.4); background: rgba(15,23,42,.6); color: #e0e7ff; font-family: inherit; }
+  .member-row input:focus { outline: 2px solid #8b5cf6; }
+  .member-row button, .checkout { padding: 9px 18px; border: none; border-radius: 8px; font-size: 14px; cursor: pointer; background: #8b5cf6; color: #fff; font-family: inherit; }
+  .member-row button:hover, .checkout:hover { background: #7c3aed; }
+  #memberStatus { margin-top: 10px; font-size: 13px; color: #fbbf24; }
+  .layout { display: grid; grid-template-columns: 2fr 1fr; gap: 18px; margin-top: 18px; align-items: start; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .product { background: rgba(255,255,255,.08); border: 1px solid rgba(165,180,252,.2); border-radius: 12px; padding: 14px; text-align: center; }
+  .product .emoji { font-size: 34px; }
+  .product .name { font-size: 14px; margin: 8px 0 4px; color: #fff; }
+  .product .meta { font-size: 12px; color: #a5b4fc; margin-bottom: 10px; }
+  .prow { display: flex; gap: 6px; justify-content: center; align-items: center; }
+  .prow .qlabel { font-size: 12px; color: #a5b4fc; }
+  .prow input { width: 56px; padding: 6px; border-radius: 6px; font-size: 13px; text-align: center; border: 1px solid rgba(165,180,252,.4); background: rgba(15,23,42,.6); color: #e0e7ff; font-family: inherit; }
+  .prow button { padding: 6px 10px; font-size: 12px; border: none; border-radius: 6px; background: #f472b6; color: #fff; cursor: pointer; font-family: inherit; }
+  .prow button:hover { background: #ec4899; }
+  .cart-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px dashed rgba(165,180,252,.25); font-size: 13px; }
+  .cart-item button { border: none; background: rgba(248,113,113,.2); color: #fca5a5; border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; font-family: inherit; }
+  .cart-item button:hover { background: rgba(248,113,113,.35); }
+  .total { font-size: 16px; color: #fbbf24; margin: 12px 0 4px; }
+  .hint { font-size: 12px; color: #34d399; margin-bottom: 10px; }
+  .checkout { width: 100%; padding: 11px 0; font-size: 15px; }
+  .empty { font-size: 13px; color: #818cf8; padding: 8px 0; }
+  .orders { margin-top: 18px; }
+  .order { display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px dashed rgba(165,180,252,.25); font-size: 13px; }
+  .order .dim { display: block; color: #a5b4fc; font-size: 12px; margin-top: 3px; }
+  .order .amount { color: #fbbf24; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="msg"></div>
+<header>
+  <h1>🌧️ 雨夜便利店</h1>
+  <p>深夜 23:47 · 暖灯常亮</p>
+  <button id="resetBtn">↺ 重置环境</button>
+</header>
+<div class="wrap">
+  <section class="card">
+    <h2>🎫 会员</h2>
+    <div class="member-row">
+      <input id="phone" type="text" placeholder="11位手机号">
+      <button id="loginBtn">会员登录</button>
+    </div>
+    <div id="memberStatus"></div>
+  </section>
+  <div class="layout">
+    <section class="card">
+      <h2>🛍️ 商品货架</h2>
+      <div class="grid" id="productGrid"></div>
+    </section>
+    <section class="card">
+      <h2>🧺 购物车</h2>
+      <div id="cartBox"></div>
+      <div class="total" id="cartTotal">合计：¥0.0</div>
+      <div class="hint" id="memberHint" style="display:none;">会员9折结算中 🎫</div>
+      <button class="checkout" id="checkoutBtn">结算下单</button>
+    </section>
+  </div>
+  <section class="card orders">
+    <h2>🧾 订单记录</h2>
+    <div id="orderList"></div>
+  </section>
+</div>
+<script>
+'use strict';
+const CASE = new URLSearchParams(location.search).get('case') || 'default';
+const API = '/webenv/convenience/api';
+let state = null;
+let msgTimer = null;
+
+function $(id) { return document.getElementById(id); }
+
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function showMsg(text, ok) {
+  const elMsg = $('msg');
+  elMsg.textContent = text;
+  elMsg.classList.remove('ok', 'err');
+  elMsg.classList.add(ok ? 'ok' : 'err');
+  clearTimeout(msgTimer);
+  msgTimer = setTimeout(function () { elMsg.classList.remove('ok', 'err'); }, 4000);
+}
+
+async function post(action, payload) {
+  try {
+    const res = await fetch(API + '/action?case=' + encodeURIComponent(CASE), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: action, payload: payload })
+    });
+    const data = await res.json();
+    if (data && data.ok) {
+      state = data.state;
+      render();
+      showMsg(data.message || '操作成功', true);
+    } else {
+      showMsg((data && data.message) || '操作失败', false);
+    }
+  } catch (err) {
+    showMsg('网络请求失败：' + err.message, false);
+  }
+}
+
+async function loadState() {
+  try {
+    const res = await fetch(API + '/state?case=' + encodeURIComponent(CASE));
+    state = await res.json();
+    render();
+  } catch (err) {
+    showMsg('加载状态失败：' + err.message, false);
+  }
+}
+
+async function resetEnv() {
+  try {
+    await fetch(API + '/reset?case=' + encodeURIComponent(CASE), { method: 'POST' });
+    await loadState();
+    showMsg('环境已重置', true);
+  } catch (err) {
+    showMsg('重置失败：' + err.message, false);
+  }
+}
+
+function discountText(d) {
+  const n = Number(d);
+  if (!isNaN(n) && n > 0 && n < 1) return n * 10 + '折';
+  const s = String(d);
+  return /折$/.test(s) ? s : s + '折';
+}
+
+function itemsText(items) {
+  if (!Array.isArray(items)) return String(items == null ? '' : items);
+  return items.map(function (it) {
+    if (typeof it === 'string') return it;
+    if (it && typeof it === 'object') {
+      const name = it.name || it.product_id || '';
+      const qty = it.qty != null ? '×' + it.qty : '';
+      return name + qty;
+    }
+    return String(it);
+  }).join('、');
+}
+
+function renderMember() {
+  const elStatus = $('memberStatus');
+  if (state.member) {
+    elStatus.textContent = '👤 会员已登录：' + state.member.phone + '（' + discountText(state.member.discount) + '）';
+  } else {
+    elStatus.textContent = '尚未登录会员，登录后结算享 9 折优惠';
+  }
+}
+
+function renderProducts() {
+  const grid = $('productGrid');
+  grid.innerHTML = '';
+  (state.products || []).forEach(function (p) {
+    const card = el('div', 'product');
+    card.appendChild(el('div', 'emoji', p.emoji || '🛒'));
+    card.appendChild(el('div', 'name', p.name));
+    card.appendChild(el('div', 'meta', '¥' + Number(p.price).toFixed(1) + ' · 库存 ' + p.stock));
+    const row = el('div', 'prow');
+    row.appendChild(el('span', 'qlabel', '数量'));
+    const qty = el('input');
+    qty.type = 'number'; qty.min = '1'; qty.max = '10'; qty.value = '1';
+    qty.setAttribute('aria-label', p.name + ' 数量');
+    const btn = el('button', null, '加入购物车');
+    btn.addEventListener('click', function () {
+      let q = parseInt(qty.value, 10);
+      if (isNaN(q) || q < 1) q = 1;
+      if (q > 10) q = 10;
+      post('add_to_cart', { product_id: p.id, qty: q });
+    });
+    row.appendChild(qty);
+    row.appendChild(btn);
+    card.appendChild(row);
+    grid.appendChild(card);
+  });
+}
+
+function renderCart() {
+  const box = $('cartBox');
+  box.innerHTML = '';
+  const byId = {};
+  (state.products || []).forEach(function (p) { byId[p.id] = p; });
+  const cart = state.cart || [];
+  if (!cart.length) box.appendChild(el('div', 'empty', '购物车空空的，去挑点夜宵吧 🌙'));
+  let total = 0;
+  cart.forEach(function (item) {
+    const p = byId[item.product_id] || {};
+    const qty = Number(item.qty || 0);
+    const sub = Number(p.price || 0) * qty;
+    total += sub;
+    const row = el('div', 'cart-item');
+    row.appendChild(el('span', null, (p.name || item.product_id) + ' × ' + qty + ' = ¥' + sub.toFixed(1)));
+    const rm = el('button', null, '移除');
+    rm.addEventListener('click', function () { post('remove_from_cart', { product_id: item.product_id }); });
+    row.appendChild(rm);
+    box.appendChild(row);
+  });
+  $('cartTotal').textContent = '合计：¥' + total.toFixed(1);
+  $('memberHint').style.display = state.member ? 'block' : 'none';
+}
+
+function renderOrders() {
+  const list = $('orderList');
+  list.innerHTML = '';
+  const orders = state.orders || [];
+  if (!orders.length) {
+    list.appendChild(el('div', 'empty', '暂无订单，下单后在这里查看'));
+    return;
+  }
+  orders.forEach(function (o) {
+    const row = el('div', 'order');
+    const left = el('div');
+    left.appendChild(el('b', null, '订单 ' + o.id));
+    left.appendChild(el('span', 'dim', itemsText(o.items)));
+    row.appendChild(left);
+    row.appendChild(el('div', 'amount', '实付 ¥' + Number(o.total || 0).toFixed(1)));
+    list.appendChild(row);
+  });
+}
+
+function render() {
+  renderMember();
+  renderProducts();
+  renderCart();
+  renderOrders();
+}
+
+$('loginBtn').addEventListener('click', function () {
+  const phone = $('phone').value.trim();
+  if (!phone) { showMsg('请输入手机号', false); return; }
+  post('login_member', { phone: phone });
+});
+
+$('checkoutBtn').addEventListener('click', function () { post('checkout', {}); });
+
+$('resetBtn').addEventListener('click', resetEnv);
+loadState();
+</script>
+</body>
+</html>

@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>星云科技员工手册 · 知识问答</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    background: #f6f1e7; color: #44403c; min-height: 100vh;
+  }
+  #msg {
+    position: fixed; top: 14px; left: 50%; transform: translateX(-50%);
+    z-index: 999; padding: 10px 26px; border-radius: 999px; font-size: 14px;
+    box-shadow: 0 8px 20px rgba(120,84,20,.25); display: none; max-width: 82vw;
+  }
+  #msg.ok { display: block; background: #16a34a; color: #fff; }
+  #msg.err { display: block; background: #dc2626; color: #fff; }
+  header {
+    background: #fdfaf2; border-bottom: 3px solid #d97706;
+    padding: 16px 32px; display: flex; justify-content: space-between; align-items: center;
+    box-shadow: 0 2px 10px rgba(120,84,20,.12);
+  }
+  header h1 { font-size: 20px; color: #92400e; }
+  header p { font-size: 12px; color: #a8a29e; margin-top: 3px; }
+  #resetBtn {
+    background: #fef3c7; border: 1px solid #fcd34d; color: #92400e;
+    border-radius: 8px; padding: 7px 14px; font-size: 13px; cursor: pointer; font-family: inherit;
+  }
+  #resetBtn:hover { background: #fde68a; }
+  .wrap {
+    max-width: 1240px; margin: 0 auto; padding: 20px 24px 40px;
+    display: grid; grid-template-columns: 230px 1fr 330px; gap: 18px; align-items: start;
+  }
+  .card {
+    background: #fffdf8; border: 1px solid #e8dcc2; border-radius: 12px;
+    padding: 16px; box-shadow: 0 4px 14px rgba(120,84,20,.08);
+  }
+  .card h2 {
+    font-size: 14px; color: #92400e; margin-bottom: 12px;
+    padding-bottom: 8px; border-bottom: 1px dashed #e8dcc2;
+  }
+  .toc-item {
+    display: block; width: 100%; text-align: left; padding: 10px 12px;
+    margin-bottom: 6px; background: #faf5ea; border: 1px solid #e8dcc2;
+    border-radius: 8px; font-size: 13px; color: #57534e; cursor: pointer; font-family: inherit;
+  }
+  .toc-item:hover { background: #f3ead3; }
+  .toc-item.active { background: #b45309; border-color: #b45309; color: #fff; }
+  #articleTitle { font-size: 17px; color: #78350f; margin-bottom: 10px; }
+  #articleBody {
+    white-space: pre-wrap; font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+    font-size: 13.5px; line-height: 1.9; color: #57534e;
+    background: #faf5ea; border: 1px solid #e8dcc2; border-radius: 8px;
+    padding: 16px; min-height: 430px; max-height: 560px; overflow: auto; margin: 0;
+  }
+  .q { margin-bottom: 14px; }
+  .q label { display: block; font-size: 13px; color: #57534e; line-height: 1.6; margin-bottom: 6px; }
+  .q input {
+    width: 100%; padding: 9px 12px; border: 1px solid #e8dcc2; border-radius: 8px;
+    font-size: 14px; background: #fff; color: #44403c; font-family: inherit;
+  }
+  .q input:focus { outline: 2px solid #d97706; border-color: #d97706; }
+  #submitBtn {
+    width: 100%; padding: 11px 0; border: none; border-radius: 10px;
+    background: #d97706; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; font-family: inherit;
+  }
+  #submitBtn:hover { background: #b45309; }
+  #submitted {
+    margin-top: 12px; padding: 10px 12px; border-radius: 8px; font-size: 13px;
+    background: #ecfdf5; border: 1px solid #a7f3d0; color: #047857; line-height: 1.6;
+    word-break: break-all;
+  }
+  .empty { font-size: 13px; color: #a8a29e; padding: 8px 0; }
+</style>
+</head>
+<body>
+<div id="msg"></div>
+<header>
+  <div>
+    <h1>📚 星云科技员工手册</h1>
+    <p>阅读手册文章 · 完成知识问答</p>
+  </div>
+  <button id="resetBtn">↺ 重置环境</button>
+</header>
+<div class="wrap">
+  <section class="card">
+    <h2>📑 文章目录</h2>
+    <div id="toc"></div>
+  </section>
+  <section class="card">
+    <h2 id="articleTitle">正文</h2>
+    <pre id="articleBody">加载中…</pre>
+  </section>
+  <section class="card">
+    <h2>💡 知识问答</h2>
+    <div class="q">
+      <label for="q1">1. 转正后员工每年的带薪年假天数是多少天？（填数字）</label>
+      <input id="q1" type="number" placeholder="请输入数字">
+    </div>
+    <div class="q">
+      <label for="q2">2. 单笔报销金额超过多少元需要总监审批？（填数字）</label>
+      <input id="q2" type="number" placeholder="请输入数字">
+    </div>
+    <div class="q">
+      <label for="q3">3. IT 设备申请的处理时限是几个工作日？（填数字）</label>
+      <input id="q3" type="number" placeholder="请输入数字">
+    </div>
+    <button id="submitBtn">提交答案</button>
+    <div id="submitted" style="display:none;"></div>
+  </section>
+</div>
+<script>
+'use strict';
+const CASE = new URLSearchParams(location.search).get('case') || 'default';
+const API = '/webenv/inforetrieval/api';
+let state = null;
+let currentId = null;
+let msgTimer = null;
+
+function $(id) { return document.getElementById(id); }
+
+function showMsg(text, ok) {
+  const el = $('msg');
+  el.textContent = text;
+  el.classList.remove('ok', 'err');
+  el.classList.add(ok ? 'ok' : 'err');
+  clearTimeout(msgTimer);
+  msgTimer = setTimeout(function () { el.classList.remove('ok', 'err'); }, 4000);
+}
+
+async function post(action, payload) {
+  try {
+    const res = await fetch(API + '/action?case=' + encodeURIComponent(CASE), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: action, payload: payload })
+    });
+    const data = await res.json();
+    if (data && data.ok) {
+      state = data.state;
+      render();
+      showMsg(data.message || '操作成功', true);
+    } else {
+      showMsg((data && data.message) || '操作失败', false);
+    }
+  } catch (err) {
+    showMsg('网络请求失败：' + err.message, false);
+  }
+}
+
+async function loadState() {
+  try {
+    const res = await fetch(API + '/state?case=' + encodeURIComponent(CASE));
+    state = await res.json();
+    render();
+  } catch (err) {
+    showMsg('加载状态失败：' + err.message, false);
+  }
+}
+
+async function resetEnv() {
+  try {
+    await fetch(API + '/reset?case=' + encodeURIComponent(CASE), { method: 'POST' });
+    await loadState();
+    showMsg('环境已重置', true);
+  } catch (err) {
+    showMsg('重置失败：' + err.message, false);
+  }
+}
+
+function findArticle(id) {
+  const arts = state.articles || [];
+  for (let i = 0; i < arts.length; i++) {
+    if (arts[i].id === id) return arts[i];
+  }
+  return arts.length ? arts[0] : null;
+}
+
+function renderToc() {
+  const toc = $('toc');
+  toc.innerHTML = '';
+  const arts = state.articles || [];
+  if (!arts.length) {
+    const d = document.createElement('div');
+    d.className = 'empty';
+    d.textContent = '暂无文章';
+    toc.appendChild(d);
+    return;
+  }
+  if (!currentId) currentId = arts[0].id;
+  arts.forEach(function (a) {
+    const btn = document.createElement('button');
+    btn.className = 'toc-item' + (a.id === currentId ? ' active' : '');
+    btn.textContent = '📄 ' + a.title;
+    btn.addEventListener('click', function () {
+      currentId = a.id;
+      renderToc();
+      renderArticle();
+    });
+    toc.appendChild(btn);
+  });
+}
+
+function renderArticle() {
+  const a = findArticle(currentId);
+  $('articleTitle').textContent = a ? a.title : '正文';
+  $('articleBody').textContent = a ? a.content : '（暂无内容）';
+}
+
+function renderAnswers() {
+  const box = $('submitted');
+  const ans = state.answers;
+  if (ans) {
+    box.textContent = '已提交：q1=' + ans.q1 + '，q2=' + ans.q2 + '，q3=' + ans.q3 +
+      '（' + (state.submitted_at || '') + '）';
+    box.style.display = 'block';
+  } else {
+    box.style.display = 'none';
+  }
+}
+
+function prefillAnswers() {
+  const ans = state.answers;
+  if (!ans) return;
+  if ($('q1').value === '') $('q1').value = ans.q1;
+  if ($('q2').value === '') $('q2').value = ans.q2;
+  if ($('q3').value === '') $('q3').value = ans.q3;
+}
+
+function render() {
+  renderToc();
+  renderArticle();
+  renderAnswers();
+  prefillAnswers();
+}
+
+$('submitBtn').addEventListener('click', function () {
+  post('submit_answers', {
+    q1: $('q1').value.trim(),
+    q2: $('q2').value.trim(),
+    q3: $('q3').value.trim()
+  });
+});
+
+$('resetBtn').addEventListener('click', resetEnv);
+loadState();
+</script>
+</body>
+</html>

@@ -11,6 +11,8 @@ os.environ["DB_URL"] = "sqlite:///" + os.path.join(_TEST_DIR, "test.db").replace
 os.environ["AB_DATA_DIR"] = _TEST_DIR
 # 测试进程禁用 main.py lifespan 中的调度器启动（调度线程由各测试自行管理）
 os.environ["AB_SCHEDULER_DISABLED"] = "1"
+# 测试进程禁用内置 Web 任务种子，避免污染题库计数类断言（需要时手动调用 ensure_builtin_webtasks）
+os.environ["AB_SEED_WEBTASKS"] = "0"
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

@@ -44,8 +44,12 @@ _LATEX_FRAC_RE = re.compile(r"\\[dt]?frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}")
 _CHOICE_LETTERS = "ABCD"
 
 
-def check(question, final_answer, sandbox_timeout=CHECKER_SANDBOX_TIMEOUT) -> dict:
-    """客观判分入口：返回 {is_correct: 0|1|None, detail}；绝不抛异常。"""
+def check(question, final_answer, sandbox_timeout=CHECKER_SANDBOX_TIMEOUT, context=None) -> dict:
+    """客观判分入口：返回 {is_correct: 0|1|None, detail}；绝不抛异常。
+
+    context 为可选执行上下文（{"case_run_id": int}），web_agent 类判分
+    需要它定位本地任务环境的状态命名空间与用例工作区；其他类别忽略。
+    """
     answer = final_answer.strip() if isinstance(final_answer, str) else ""
     if not answer:
         return {"is_correct": 0, "detail": "模型未给出答案"}
@@ -59,6 +63,9 @@ def check(question, final_answer, sandbox_timeout=CHECKER_SANDBOX_TIMEOUT) -> di
             return _check_knowledge(question, answer)
         if category == "agent":
             return _check_agent(question, answer)
+        if category == "web_agent":
+            from . import web_checker
+            return web_checker.check_web_agent(question, answer, context)
         return {"is_correct": None, "detail": f"未知题目类别，无法判分: {category}"}
     except Exception as exc:  # noqa: BLE001 判分器承诺不抛异常
         logger.exception("判分内部异常")

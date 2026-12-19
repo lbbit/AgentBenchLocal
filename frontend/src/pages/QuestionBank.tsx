@@ -11,6 +11,7 @@ import { getQuestionStats } from "@/api/endpoints"
 import type { QuestionStats } from "@/api/types"
 import { DatasetCenter } from "@/components/questions/DatasetCenter"
 import { QuestionListTab } from "@/components/questions/QuestionListTab"
+import { WebTaskTab } from "@/components/questions/WebTaskTab"
 import {
   getCategoryMeta,
   getDatasetMeta,
@@ -163,10 +164,14 @@ export default function QuestionBankPage() {
       <Tabs defaultValue="list">
         <TabsList>
           <TabsTrigger value="list">题目列表</TabsTrigger>
+          <TabsTrigger value="webtasks">Web 任务</TabsTrigger>
           <TabsTrigger value="datasets">数据集中心</TabsTrigger>
         </TabsList>
         <TabsContent value="list">
           <QuestionListTab refreshKey={refreshKey} onMutated={bumpRefresh} />
+        </TabsContent>
+        <TabsContent value="webtasks">
+          <WebTaskTab onMutated={bumpRefresh} />
         </TabsContent>
         <TabsContent value="datasets">
           <DatasetCenter onChanged={bumpRefresh} />
