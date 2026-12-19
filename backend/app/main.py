@@ -143,6 +143,29 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 # 前端构建产物托管：存在才挂载，且必须放在 API 路由之后避免遮蔽 /api
 if config.FRONTEND_DIST_DIR.is_dir():
     from fastapi.staticfiles import StaticFiles
+    from starlette.exceptions import HTTPException as StarletteHTTPException
 
-    app.mount("/", StaticFiles(directory=str(config.FRONTEND_DIST_DIR), html=True), name="frontend")
-    logger.info("已挂载前端静态资源: %s", config.FRONTEND_DIST_DIR)
+    class SPAStaticFiles(StaticFiles):
+        """带 SPA history 路由回退的静态托管。
+
+        直接访问 /dashboard 等前端路由时磁盘上并无同名文件，
+        StaticFiles 会 404；此处回退返回 index.html 交给前端路由接管。
+        api/ 开头的路径不回退（保持 404，避免接口错误被 HTML 掩盖）。
+        """
+
+        async def get_response(self, path: str, scope):
+            # Windows 下 Starlette 传入的路径分隔符可能是反斜杠，归一化后再判断
+            normalized = path.replace("\\", "/")
+            fallback = not normalized.startswith("api/")
+            try:
+                response = await super().get_response(path, scope)
+            except StarletteHTTPException as exc:
+                if exc.status_code == 404 and fallback:
+                    return await super().get_response("index.html", scope)
+                raise
+            if response.status_code == 404 and fallback:
+                return await super().get_response("index.html", scope)
+            return response
+
+    app.mount("/", SPAStaticFiles(directory=str(config.FRONTEND_DIST_DIR), html=True), name="frontend")
+    logger.info("已挂载前端静态资源(SPA回退): %s", config.FRONTEND_DIST_DIR)
