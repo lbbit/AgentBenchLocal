@@ -1,5 +1,5 @@
-"""多模型并行聊天 API 测试：会话 CRUD、并行发送、独立上下文、会话级参数覆盖。"""
-import json
+"""多模型并行聊天 API 测试：会话 CRUD、流式并行发送、独立上下文、会话级参数覆盖。"""
+import time
 
 from app.services import llm_client
 
@@ -22,15 +22,34 @@ def _make_model(client, name, model_id=None):
 
 
 def _stub_chat(monkeypatch, prefix="回答"):
+    """模拟 llm_client.chat：支持 stream=True + on_delta 的流式增量。"""
     seen = []
 
-    def fake_chat(model_cfg, messages, **kwargs):
-        seen.append({"model_id": model_cfg.model_id, "messages": messages, "kwargs": kwargs})
-        return {"content": f"{prefix}:{model_cfg.model_id}", "reasoning": None,
+    def fake_chat(model_cfg, messages, stream=False, on_delta=None, **kwargs):
+        seen.append({"model_id": model_cfg.model_id, "messages": messages, "kwargs": kwargs,
+                     "stream": stream})
+        text = f"{prefix}:{model_cfg.model_id}"
+        if on_delta is not None:
+            on_delta(text[:2], "content")
+            on_delta(text[2:], "content")
+        return {"content": text, "reasoning": None,
                 "usage": {"prompt_tokens": 10, "completion_tokens": 5}}
 
     monkeypatch.setattr(llm_client, "chat", fake_chat)
     return seen
+
+
+def _wait_live_done(client, session_id, timeout=5.0):
+    """轮询 /live 直到 status == done（后台线程为异步）。"""
+    deadline = time.time() + timeout
+    state = None
+    while time.time() < deadline:
+        body = client.get(f"/api/chat/sessions/{session_id}/live").json()
+        state = body.get("data")
+        if state is not None and state.get("status") == "done":
+            return state
+        time.sleep(0.02)
+    raise AssertionError(f"live 未在 {timeout}s 内完成: {state}")
 
 
 def test_chat_meta(client):
@@ -70,28 +89,76 @@ def test_create_session_unknown_model(client):
     assert "不存在" in body["message"]
 
 
-def test_send_message_parallel_and_persist(client, monkeypatch):
+def test_send_message_returns_immediately_then_streams(client, monkeypatch):
+    """发送立刻返回（user 消息可见），后台线程并行流式回复，收尾后落库。"""
     m1 = _make_model(client, "模型A")
     m2 = _make_model(client, "模型B")
     sess = client.post("/api/chat/sessions", json={"model_ids": [m1["id"], m2["id"]]}).json()["data"]
 
     seen = _stub_chat(monkeypatch)
+    started = time.time()
     body = client.post(f"/api/chat/sessions/{sess['id']}/messages", json={"content": "你好"}).json()
+    elapsed = time.time() - started
     assert body["code"] == 0
     data = body["data"]
     assert data["turn_index"] == 1
     assert data["user_message"]["content"] == "你好"
-    assert len(data["replies"]) == 2
-    assert {r["model_config_id"] for r in data["replies"]} == {m1["id"], m2["id"]}
-    # 每个模型都被调用了一次
+    # 立即返回：不等模型（结构上应带 live 快照）
+    assert data["live"] is not None
+    assert data["live"]["status"] == "running"
+    assert len(data["live"]["models"]) == 2
+    assert elapsed < 3
+
+    state = _wait_live_done(client, sess["id"])
+    by_id = {e["model_config_id"]: e for e in state["models"]}
+    assert by_id[m1["id"]]["status"] == "done"
+    assert by_id[m1["id"]]["content"] == "回答:model-模型A"
+    assert by_id[m2["id"]]["content"] == "回答:model-模型B"
     assert len(seen) == 2
+    # 流式调用
+    assert all(e["stream"] for e in seen)
 
     # 会话详情：1 条 user + 2 条 assistant
     detail = client.get(f"/api/chat/sessions/{sess['id']}").json()["data"]
     assert detail["message_count"] == 3
     assert len(detail["messages"]) == 3
-    # 默认标题被首条消息填充
     assert detail["title"] == "你好"
+
+
+def test_live_exposes_incremental_deltas(client, monkeypatch):
+    """流式增量在 live 状态里逐块累积（思考 + 正文分别累积）。"""
+    m1 = _make_model(client, "模型A")
+    sess = client.post("/api/chat/sessions", json={"model_ids": [m1["id"]]}).json()["data"]
+    gate = {"release": False}
+
+    def fake_chat(model_cfg, messages, stream=False, on_delta=None, **kwargs):
+        if on_delta is not None:
+            on_delta("先想", "reasoning")
+            on_delta("再想", "reasoning")
+            on_delta("答", "content")
+        # 模拟慢流：等待释放后再返回最终结果
+        while not gate["release"]:
+            time.sleep(0.01)
+        return {"content": "答", "reasoning": "先想再想",
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+    monkeypatch.setattr(llm_client, "chat", fake_chat)
+    client.post(f"/api/chat/sessions/{sess['id']}/messages", json={"content": "hi"})
+    # 等增量出现（streaming 态）
+    deadline = time.time() + 3
+    partial = None
+    while time.time() < deadline:
+        state = client.get(f"/api/chat/sessions/{sess['id']}/live").json()["data"]
+        if state and state["models"][0]["status"] == "streaming":
+            partial = state
+            break
+        time.sleep(0.02)
+    assert partial is not None
+    entry = partial["models"][0]
+    assert entry["reasoning"] == "先想再想"
+    assert entry["content"] == "答"
+    gate["release"] = True
+    _wait_live_done(client, sess["id"])
 
 
 def test_second_turn_keeps_per_model_context_separate(client, monkeypatch):
@@ -102,9 +169,11 @@ def test_second_turn_keeps_per_model_context_separate(client, monkeypatch):
 
     seen = _stub_chat(monkeypatch)
     client.post(f"/api/chat/sessions/{sess['id']}/messages", json={"content": "第一轮问题"})
+    _wait_live_done(client, sess["id"])
     seen.clear()
 
     client.post(f"/api/chat/sessions/{sess['id']}/messages", json={"content": "第二轮问题"})
+    _wait_live_done(client, sess["id"])
     assert len(seen) == 2
     for entry in seen:
         contents = [m["content"] for m in entry["messages"] if m["role"] == "assistant"]
@@ -121,6 +190,7 @@ def test_session_params_temperature_override(client, monkeypatch):
     seen = _stub_chat(monkeypatch)
     client.post(f"/api/chat/sessions/{sess['id']}/messages",
                 json={"content": "hi", "params": {"temperature": 0.1, "reasoning_effort": "high"}})
+    _wait_live_done(client, sess["id"])
     for entry in seen:
         assert entry["kwargs"].get("temperature") == 0.1
         assert entry["kwargs"].get("reasoning_effort") == "high"
@@ -141,6 +211,7 @@ def test_session_params_per_model_override(client, monkeypatch):
         "content": "hi",
         "params": {"temperature": 0.3, "per_model": {str(m1["id"]): {"temperature": 0.9}}},
     })
+    _wait_live_done(client, sess["id"])
     by_model = {e["model_id"]: e for e in seen}
     assert by_model["model-模型A"]["kwargs"].get("temperature") == 0.9
     assert by_model["model-模型B"]["kwargs"].get("temperature") == 0.3
@@ -152,7 +223,7 @@ def test_model_failure_isolated(client, monkeypatch):
     m2 = _make_model(client, "模型B")
     sess = client.post("/api/chat/sessions", json={"model_ids": [m1["id"], m2["id"]]}).json()["data"]
 
-    def fake_chat(model_cfg, messages, **kwargs):
+    def fake_chat(model_cfg, messages, stream=False, on_delta=None, **kwargs):
         if model_cfg.model_id == "model-模型A":
             raise llm_client.LLMError(llm_client.CATEGORY_API, "模型服务返回错误（Error code: 500）")
         return {"content": "ok", "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
@@ -160,7 +231,8 @@ def test_model_failure_isolated(client, monkeypatch):
     monkeypatch.setattr(llm_client, "chat", fake_chat)
     body = client.post(f"/api/chat/sessions/{sess['id']}/messages", json={"content": "hi"}).json()
     assert body["code"] == 0
-    replies = body["data"]["replies"]
+    state = _wait_live_done(client, sess["id"])
+    replies = state["models"]
     failed = [r for r in replies if r["error"]]
     assert len(failed) == 1
     assert "500" in failed[0]["error"]

@@ -61,6 +61,7 @@ import type {
   ChatSessionDetail,
   ChatSendResult,
   ChatMeta,
+  ChatLiveState,
 } from "@/api/types"
 
 /* ============================== 健康检查 ============================== */
@@ -423,3 +424,8 @@ export const deleteChatSession = (id: number): Promise<void> => http.del<void>(`
 /** POST /api/chat/sessions/{id}/messages ???? ? ???????? */
 export const sendChatMessage = (id: number, content: string, params?: Record<string, unknown>): Promise<ChatSendResult> =>
   http.post<ChatSendResult>(`/chat/sessions/${id}/messages`, { content, params })
+
+
+/** GET /api/chat/sessions/{id}/live ???????????? null? */
+export const getChatLive = (id: number): Promise<ChatLiveState | null> =>
+  http.get<ChatLiveState | null>(`/chat/sessions/${id}/live`)

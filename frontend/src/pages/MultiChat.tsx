@@ -11,6 +11,7 @@
  */
 import {
   Bot,
+  ChevronRight,
   Loader2,
   MessageSquarePlus,
   Send,
@@ -23,6 +24,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   createChatSession,
   deleteChatSession,
+  getChatLive,
   getChatMeta,
   getChatSession,
   listChatSessions,
@@ -31,6 +33,8 @@ import {
   updateChatSession,
 } from "@/api/endpoints"
 import type {
+  ChatLiveModel,
+  ChatLiveState,
   ChatMessage,
   ChatSession,
   ChatSessionDetail,
@@ -132,9 +136,48 @@ function ModelMultiSelect({
   )
 }
 
-/** 一条消息气泡（user / assistant），含思考块折叠 */
+/** 思考过程块：默认折叠（折叠时展示最新一段），点击展开/折叠（类似常见 AI 聊天工具） */
+function ReasoningBlock({ text, streaming }: { text: string; streaming?: boolean }) {
+  const [open, setOpen] = useState(false)
+  const bodyRef = useRef<HTMLDivElement | null>(null)
+  const trimmed = text.trim()
+  useEffect(() => {
+    if (open && bodyRef.current) {
+      bodyRef.current.scrollTop = bodyRef.current.scrollHeight
+    }
+  }, [trimmed, open])
+  if (!trimmed) return null
+  // 折叠态预览：取最后一段非空行（最长 120 字）
+  const lines = trimmed.split(/\n+/).map(line => line.trim()).filter(Boolean)
+  const latestLine = lines[lines.length - 1] ?? trimmed
+  const preview = latestLine.length > 120 ? latestLine.slice(-120) : latestLine
+  return (
+    <div className="mb-1.5">
+      <button
+        type="button"
+        onClick={() => setOpen(prev => !prev)}
+        className="flex w-full items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+        aria-expanded={open}
+      >
+        <ChevronRight className={cn("h-3 w-3 shrink-0 transition-transform", open && "rotate-90")} aria-hidden="true" />
+        {streaming && <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden="true" />}
+        <span className="shrink-0">{streaming ? "思考中…" : "思考过程"}</span>
+        {!open && <span className="min-w-0 truncate opacity-60">· {preview}</span>}
+      </button>
+      {open && (
+        <div
+          ref={bodyRef}
+          className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap break-words rounded-md border bg-background/60 p-2 text-xs leading-relaxed text-muted-foreground"
+        >
+          {trimmed}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** 一条消息气泡（user / assistant），含思考过程折叠块 */
 function MessageBubble({ message }: { message: ChatMessage }) {
-  const [showReasoning, setShowReasoning] = useState(false)
   const isUser = message.role === "user"
   return (
     <div className={cn("flex flex-col gap-1", isUser ? "items-end" : "items-start")}>
@@ -148,30 +191,58 @@ function MessageBubble({ message }: { message: ChatMessage }) {
               : "border bg-muted/60"
         )}
       >
+        {message.reasoning ? <ReasoningBlock text={message.reasoning} /> : null}
         {message.error ? (
           <span>调用失败：{message.error}</span>
         ) : (
           message.content || "（空回复）"
-        )}
-        {message.reasoning && (
-          <div className="mt-2 border-t border-current/20 pt-1.5">
-            <button
-              type="button"
-              className="text-xs underline opacity-70"
-              onClick={() => setShowReasoning(prev => !prev)}
-            >
-              {showReasoning ? "收起思考过程" : "查看思考过程"}
-            </button>
-            {showReasoning && (
-              <p className="mt-1 whitespace-pre-wrap text-xs opacity-70">{message.reasoning}</p>
-            )}
-          </div>
         )}
       </div>
       <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
         {!isUser && message.model_name && <span>{message.model_name}</span>}
         {!isUser && message.duration_ms != null && <span>{(message.duration_ms / 1000).toFixed(1)}s</span>}
         {!isUser && message.completion_tokens != null && <span>{message.completion_tokens} tok</span>}
+      </div>
+    </div>
+  )
+}
+
+/** 流式回复气泡：内容/思考过程实时增量渲染（未落库的当轮临时消息） */
+function LiveBubble({ entry }: { entry: ChatLiveModel }) {
+  const running = entry.status === "pending" || entry.status === "streaming"
+  const hasContent = Boolean(entry.content)
+  const hasReasoning = Boolean(entry.reasoning)
+  return (
+    <div className="flex flex-col gap-1 items-start">
+      <div
+        className={cn(
+          "max-w-[95%] w-full whitespace-pre-wrap break-words rounded-lg border px-3 py-2 text-sm leading-relaxed",
+          entry.error ? "border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400" : "bg-muted/60"
+        )}
+      >
+        {hasReasoning && <ReasoningBlock text={entry.reasoning} streaming={running} />}
+        {entry.error ? (
+          <span>调用失败：{entry.error}</span>
+        ) : hasContent ? (
+          <span>
+            {entry.content}
+            {running && (
+              <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-foreground/70 align-baseline" aria-hidden="true" />
+            )}
+          </span>
+        ) : running ? (
+          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            {entry.status === "pending" ? "等待响应…" : "正在生成…"}
+          </span>
+        ) : (
+          "（空回复）"
+        )}
+      </div>
+      <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+        {entry.model_name && <span>{entry.model_name}</span>}
+        {entry.duration_ms != null && <span>{(entry.duration_ms / 1000).toFixed(1)}s</span>}
+        {entry.completion_tokens != null && <span>{entry.completion_tokens} tok</span>}
       </div>
     </div>
   )
@@ -191,6 +262,10 @@ export default function MultiChatPage() {
   const [showParams, setShowParams] = useState(false)
   /** 对话框列数（1-4）：1 单列大气泡 / 2 / 3 / 4 列并排 */
   const [columns, setColumns] = useState<1 | 2 | 3 | 4>(2)
+  /** 当轮流式状态（GET /api/chat/sessions/{id}/live 轮询） */
+  const [live, setLive] = useState<ChatLiveState | null>(null)
+  /** 当轮已发送但尚未进入 detail 的 user 消息（立即显示用） */
+  const [pendingUser, setPendingUser] = useState<string | null>(null)
 
   // 新建会话对话框
   const [createOpen, setCreateOpen] = useState(false)
@@ -264,6 +339,22 @@ export default function MultiChatPage() {
     setSystemPrompt(p.system_prompt ?? "")
   }, [detail])
 
+  /** 切到某会话时：若该会话还有进行中的轮次（刷新页面后），恢复 live 流式展示 */
+  useEffect(() => {
+    if (activeId == null) return
+    let cancelled = false
+    getChatLive(activeId)
+      .then(state => {
+        if (!cancelled && state && state.status === "running") {
+          setLive(state)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [activeId])
+
   /** 滚到底（新消息时） */
   useEffect(() => {
     const el = scrollRef.current
@@ -297,22 +388,75 @@ export default function MultiChatPage() {
     }
   }
 
-  /** 发送消息：同一条内容并发发给所有模型 */
+  /** 发送消息：立刻显示 user 消息，随后轮询 live 状态流式渲染每个模型的回复 */
   const handleSend = async () => {
     const content = input.trim()
     if (!content || activeId == null || sending) return
     setSending(true)
     setInput("")
+    setPendingUser(content)
     try {
-      await sendChatMessage(activeId, content, buildParams() as Record<string, unknown>)
-      await loadDetail(activeId)
+      const resp = await sendChatMessage(activeId, content, buildParams() as Record<string, unknown>)
+      // 立刻进入流式：服务端返回本轮 live 快照（所有模型 pending）
+      setLive(resp.live ?? null)
+      // 收到消息后立刻把 user 消息 + 空回复渲染出来（不用等所有模型）
+      setDetail(prev =>
+        prev
+          ? {
+              ...prev,
+              messages: [...prev.messages, resp.user_message].sort(
+                (a, b) => a.turn_index - b.turn_index || a.id - b.id
+              ),
+            }
+          : prev
+      )
+      setPendingUser(null)
       await loadSessions()
     } catch {
       setInput(content)
+      setPendingUser(null)
     } finally {
       setSending(false)
     }
   }
+
+  /** 轮询 live 状态（当轮进行中）直到 done，然后重新加载会话详情 */
+  const liveRunning = live?.status === "running"
+  useEffect(() => {
+    if (activeId == null || !liveRunning) return
+    let cancelled = false
+    const poll = async () => {
+      try {
+        const state = await getChatLive(activeId)
+        if (cancelled) return
+        if (state) setLive(state)
+        if (!state || state.status === "done") {
+          // 收尾：加载详情（落库消息）+ 清 live
+          await loadDetail(activeId)
+          if (!cancelled) {
+            setLive(null)
+            setPendingUser(null)
+          }
+          await loadSessions()
+        }
+      } catch {
+        // 轮询失败静默，下一拍重试
+      }
+    }
+    const timer = window.setInterval(() => void poll(), 400)
+    // 立刻先拍一次
+    void poll()
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [activeId, liveRunning, loadDetail, loadSessions])
+
+  /** 切换会话时清掉上轮的 live / pending 状态 */
+  useEffect(() => {
+    setLive(null)
+    setPendingUser(null)
+  }, [activeId])
 
   /** 新建会话 */
   const handleCreate = async () => {
@@ -365,6 +509,15 @@ export default function MultiChatPage() {
       items: msgs.filter(m => m.role === "user" || m.model_config_id === model.id),
     }))
   }, [detail, sessionModels])
+
+  /** 当轮流式状态按模型索引（用于在每列底部渲染 LiveBubble） */
+  const liveByModel = useMemo(() => {
+    const map = new Map<number, ChatLiveModel>()
+    if (live && live.status === "running") {
+      live.models.forEach(entry => map.set(entry.model_config_id, entry))
+    }
+    return map
+  }, [live])
 
   const effortOptions = useMemo(() => {
     const base = REASONING_EFFORT_OPTIONS.filter(o => o.value !== "")
@@ -552,24 +705,37 @@ export default function MultiChatPage() {
                   className="grid gap-3"
                   style={{ gridTemplateColumns: `repeat(${Math.max(1, Math.min(columns, columnsData.length))}, minmax(0, 1fr))` }}
                 >
-                  {columnsData.map(({ model, items }) => (
-                    <Card key={model.id} className="flex min-h-[420px] min-w-0 flex-col overflow-hidden">
-                      <div className="flex items-center gap-2 border-b bg-muted/40 px-3 py-2">
-                        <Badge variant="secondary" className="max-w-full truncate font-medium">{model.name}</Badge>
-                        <span className="truncate text-xs text-muted-foreground">{model.model_id}</span>
-                      </div>
-                      <CardContent
-                        className="flex-1 space-y-2 overflow-y-auto p-3"
-                        style={{ maxHeight: "56vh" }}
-                      >
-                        {items.length === 0 ? (
-                          <p className="text-xs text-muted-foreground">还没有消息，发送第一条提问开始吧。</p>
-                        ) : (
-                          items.map(msg => <MessageBubble key={msg.id} message={msg} />)
-                        )}
-                      </CardContent>
-                    </Card>
-                  ))}
+                  {columnsData.map(({ model, items }) => {
+                    const liveEntry = liveByModel.get(model.id)
+                    return (
+                      <Card key={model.id} className="flex min-h-[420px] min-w-0 flex-col overflow-hidden">
+                        <div className="flex items-center gap-2 border-b bg-muted/40 px-3 py-2">
+                          <Badge variant="secondary" className="max-w-full truncate font-medium">{model.name}</Badge>
+                          <span className="truncate text-xs text-muted-foreground">{model.model_id}</span>
+                        </div>
+                        <CardContent
+                          className="flex-1 space-y-2 overflow-y-auto p-3"
+                          style={{ maxHeight: "56vh" }}
+                        >
+                          {items.length === 0 && !liveEntry && !pendingUser ? (
+                            <p className="text-xs text-muted-foreground">还没有消息，发送第一条提问开始吧。</p>
+                          ) : (
+                            <>
+                              {items.map(msg => <MessageBubble key={msg.id} message={msg} />)}
+                              {pendingUser && (
+                                <div className="flex flex-col items-end">
+                                  <div className="max-w-[95%] whitespace-pre-wrap break-words rounded-lg bg-primary px-3 py-2 text-sm leading-relaxed text-primary-foreground">
+                                    {pendingUser}
+                                  </div>
+                                </div>
+                              )}
+                              {liveEntry && <LiveBubble key={`live-${liveEntry.model_config_id}`} entry={liveEntry} />}
+                            </>
+                          )}
+                        </CardContent>
+                      </Card>
+                    )
+                  })}
                 </div>
               )}
 
@@ -586,14 +752,23 @@ export default function MultiChatPage() {
                     }
                   }}
                   placeholder="输入问题，Ctrl+Enter 或点「发送」→ 同时发给上面所有模型…"
-                  disabled={sending}
+                  disabled={sending || liveRunning}
                 />
                 <div className="mt-2 flex items-center justify-between">
                   <p className="text-xs text-muted-foreground">
-                    共 {sessionModels.length} 个模型将同时收到这条消息
+                    {liveRunning
+                      ? "模型正在回复中… 收到全部回复后可继续发送"
+                      : `共 ${sessionModels.length} 个模型将同时收到这条消息`}
                   </p>
-                  <Button onClick={() => void handleSend()} disabled={sending || input.trim() === ""}>
-                    {sending ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Send aria-hidden="true" />}
+                  <Button
+                    onClick={() => void handleSend()}
+                    disabled={sending || liveRunning || input.trim() === ""}
+                  >
+                    {sending || liveRunning ? (
+                      <Loader2 className="animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Send aria-hidden="true" />
+                    )}
                     发送
                   </Button>
                 </div>

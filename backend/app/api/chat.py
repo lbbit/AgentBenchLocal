@@ -92,8 +92,16 @@ def delete_chat_session(session_id: int, db: Session = Depends(get_db)):
 
 @router.post("/sessions/{session_id}/messages")
 def send_chat_message(session_id: int, payload: MessageCreate, db: Session = Depends(get_db)):
-    """发送消息：并行请求会话内全部模型，返回本轮每模型回复。"""
+    """发送消息（流式）：立刻落库 user 消息并返回 turn_index；后台线程并行流式调各模型。
+    前端随后轮询 GET /api/chat/sessions/{id}/live 获取每个模型的流式增量。"""
     try:
-        return ok(multi_chat.send_message(db, session_id, payload.content, payload.params))
+        return ok(multi_chat.start_message(db, session_id, payload.content, payload.params))
     except ValueError as exc:
         return fail(str(exc))
+
+
+@router.get("/sessions/{session_id}/live")
+def get_chat_live(session_id: int):
+    """当前轮实时流式状态：{turn_index, status, models: [{model_config_id, model_name,
+    content, reasoning, status, error, duration_ms, completion_tokens}]}；无则 data=null。"""
+    return ok(multi_chat.get_live_state(session_id))

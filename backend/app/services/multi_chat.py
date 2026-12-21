@@ -8,13 +8,16 @@ per_model 覆盖）只作用于本会话，不回写 model_configs（「这些�
 """
 import json
 import logging
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
+from ..database import SessionLocal
 from ..models import ChatMessage, ChatSession, ModelConfig
 from . import llm_client
 
@@ -236,6 +239,264 @@ def _call_one(model: ModelConfig, messages: List[dict], eff: Dict[str, Any]) -> 
             "duration_ms": int((time.monotonic() - started) * 1000),
             "error": str(exc),
         }
+
+
+# ---------------------------------------------------------------------
+# 流式实时状态（Live）：发送后立刻可见 + 每模型 token 级增量
+# ---------------------------------------------------------------------
+# 结构：{session_id: {"turn_index": int, "status": "running"|"done", "started_at": str,
+#                     "models": {"<model_config_id>": {model_config_id, model_name,
+#                        content, reasoning, status, error, duration_ms, completion_tokens}}}}
+# 仅存于进程内存（前端轮询 GET /api/chat/sessions/{id}/live 读取），落库仍走 chat_messages。
+_LIVE: Dict[int, dict] = {}
+_LIVE_LOCK = threading.Lock()
+# 流式输出状态：pending(未开始) / streaming(收到增量) / done / error
+_LIVE_MODEL_PENDING = "pending"
+_LIVE_MODEL_STREAMING = "streaming"
+_LIVE_MODEL_DONE = "done"
+_LIVE_MODEL_ERROR = "error"
+
+
+def get_live_state(session_id: int) -> Optional[dict]:
+    """取某会话当前轮的实时流式状态（无则 None）。"""
+    with _LIVE_LOCK:
+        state = _LIVE.get(session_id)
+        if state is None:
+            return None
+        # 深拷贝快照，避免调用方序列化时被后台线程改写（浅拷贝再拼装即可）
+        return {
+            "turn_index": state.get("turn_index"),
+            "status": state.get("status"),
+            "started_at": state.get("started_at"),
+            "models": [dict(entry) for entry in state.get("models", {}).values()],
+        }
+
+
+def clear_live_state(session_id: int) -> None:
+    with _LIVE_LOCK:
+        _LIVE.pop(session_id, None)
+
+
+def _new_live_state(turn_index: int, model_entries: List[dict]) -> dict:
+    """构造一轮的初始 live 状态（所有模型 pending、空内容）。"""
+    return {
+        "turn_index": turn_index,
+        "status": "running",
+        "started_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
+        "models": {str(e["model_config_id"]): e for e in model_entries},
+    }
+
+
+def start_message(db: Session, session_id: int, content: str,
+                  params: Optional[dict] = None) -> dict:
+    """**异步流式**发送：立刻落库 user 消息并返回 turn_index，后台线程并行流式调各模型。
+
+    前端拿到返回后立刻能显示 user 消息；随后轮询 `get_live_state(session_id)`
+    取每个模型的流式增量（content/reasoning），完成后 reload 会话详情。
+    """
+    session = db.get(ChatSession, session_id)
+    if session is None:
+        raise ValueError(f"会话不存在: {session_id}")
+    text = (content or "").strip()
+    if not text:
+        raise ValueError("消息内容不能为空")
+    with _LIVE_LOCK:
+        state = _LIVE.get(session_id)
+        if state is not None and state.get("status") == "running":
+            raise ValueError("上一轮回答还在进行中，请稍候")
+    if params is not None:
+        session.params = json.dumps(params, ensure_ascii=False)
+
+    model_ids = _parse_json(session.model_ids, []) or []
+    models = db.query(ModelConfig).filter(ModelConfig.id.in_(model_ids)).all()
+    model_by_id = {m.id: m for m in models}
+
+    max_turn = (
+        db.query(ChatMessage.turn_index)
+        .filter(ChatMessage.session_id == session_id)
+        .order_by(ChatMessage.turn_index.desc())
+        .first()
+    )
+    turn_index = (max_turn[0] if max_turn else 0) + 1
+
+    history = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.session_id == session_id, ChatMessage.turn_index < turn_index)
+        .order_by(ChatMessage.turn_index.asc(), ChatMessage.id.asc())
+        .all()
+    )
+
+    user_msg = ChatMessage(session_id=session_id, turn_index=turn_index, role="user", content=text)
+    db.add(user_msg)
+    if session.title == "新会话" and turn_index == 1:
+        session.title = text[:60]
+    session.updated_at = datetime.now()
+    db.commit()
+    db.refresh(user_msg)
+
+    # 先把 live 状态挂上（所有模型 pending），前端轮询立刻有数据
+    model_entries = [
+        {
+            "model_config_id": mid,
+            "model_name": model_by_id[mid].name if mid in model_by_id else f"模型 #{mid}",
+            "content": "",
+            "reasoning": "",
+            "status": _LIVE_MODEL_PENDING,
+            "error": None,
+            "duration_ms": None,
+            "completion_tokens": None,
+        }
+        for mid in model_ids
+    ]
+    with _LIVE_LOCK:
+        _LIVE[session_id] = _new_live_state(turn_index, model_entries)
+
+    # 快照：后台线程自建 SessionLocal，不复用请求会话（history 转成纯 dict，避免 ORM 对象跨线程）
+    history_snapshot = [
+        {"turn_index": m.turn_index, "role": m.role, "model_config_id": m.model_config_id,
+         "content": m.content}
+        for m in history
+    ]
+    snapshot = {
+        "history": history_snapshot,
+        "text": text,
+        "model_ids": list(model_ids),
+        "model_names": {mid: (model_by_id[mid].name if mid in model_by_id else None) for mid in model_ids},
+        "eff": {mid: _effective_params(session, mid) for mid in model_ids},
+        "system_prompt": (_parse_json(session.params, {}) or {}).get("system_prompt") or "",
+    }
+    thread = threading.Thread(
+        target=_run_turn_stream, args=(session_id, turn_index, snapshot), daemon=True, name=f"chat-turn-{session_id}"
+    )
+    thread.start()
+
+    return {
+        "turn_index": turn_index,
+        "user_message": message_to_dict(user_msg),
+        "live": get_live_state(session_id),
+    }
+
+
+def _stream_one_model(model: Optional[ModelConfig], model_id: int, messages: List[dict],
+                      eff: Dict[str, Any], session_id: int) -> dict:
+    """在后台线程里流式调用一个模型：增量写 _LIVE[session_id].models[model_id]。"""
+    started = time.monotonic()
+
+    def _update(**fields) -> None:
+        with _LIVE_LOCK:
+            state = _LIVE.get(session_id)
+            if state and str(model_id) in state["models"]:
+                state["models"][str(model_id)].update(fields)
+
+    if model is None:
+        _update(status=_LIVE_MODEL_ERROR, error=f"模型不存在: {model_id}")
+        return {"content": None, "reasoning": None, "usage": {}, "duration_ms": 0,
+                "error": f"模型不存在: {model_id}"}
+
+    def on_delta(delta: str, kind: str) -> None:
+        with _LIVE_LOCK:
+            state = _LIVE.get(session_id)
+            if not state:
+                return
+            entry = state["models"].get(str(model_id))
+            if entry is None:
+                return
+            if kind == "reasoning":
+                entry["reasoning"] += delta
+            else:
+                entry["content"] += delta
+            entry["status"] = _LIVE_MODEL_STREAMING
+
+    try:
+        kwargs: Dict[str, Any] = {}
+        if eff.get("temperature") is not None:
+            kwargs["temperature"] = float(eff["temperature"])
+        if eff.get("max_tokens") is not None:
+            kwargs["max_tokens"] = int(eff["max_tokens"])
+        if eff.get("reasoning_effort"):
+            kwargs["reasoning_effort"] = eff["reasoning_effort"]
+        resp = llm_client.chat(model, messages, stream=True, on_delta=on_delta, **kwargs)
+        content = (resp.get("content") or "").strip()
+        reasoning = resp.get("reasoning") or ""
+        usage = resp.get("usage") or {}
+        duration_ms = int((time.monotonic() - started) * 1000)
+        # 流式结束后把最终值写回（content 已由 on_delta 累积，这里以最终响应为准去重空白）
+        _update(content=content or "（模型返回空内容）", reasoning=reasoning,
+                status=_LIVE_MODEL_DONE, duration_ms=duration_ms,
+                completion_tokens=int(usage.get("completion_tokens") or 0))
+        return {"content": content or "（模型返回空内容）", "reasoning": reasoning or None,
+                "usage": usage, "duration_ms": duration_ms, "error": None}
+    except Exception as exc:  # noqa: BLE001 单模型失败不影响其它模型
+        logger.warning("multi-chat 流式模型 %s 调用失败: %s", getattr(model, "name", model_id), exc)
+        duration_ms = int((time.monotonic() - started) * 1000)
+        _update(status=_LIVE_MODEL_ERROR, error=str(exc), duration_ms=duration_ms)
+        return {"content": None, "reasoning": None, "usage": {}, "duration_ms": duration_ms,
+                "error": str(exc)}
+
+
+def _run_turn_stream(session_id: int, turn_index: int, snapshot: dict) -> None:
+    """后台线程：并行流式调用所有模型，结束后落库 assistant 消息。"""
+    db = SessionLocal()
+    try:
+        model_ids: List[int] = snapshot["model_ids"]
+        models = db.query(ModelConfig).filter(ModelConfig.id.in_(model_ids)).all()
+        model_by_id = {m.id: m for m in models}
+
+        def _run(model_id: int) -> dict:
+            model = model_by_id.get(model_id)
+            # 用与同步路径相同的「构建某模型视角消息」逻辑（此处从快照重建）
+            messages = _build_messages_from_snapshot(snapshot, model_id)
+            return _stream_one_model(model, model_id, messages, snapshot["eff"].get(model_id, {}), session_id)
+
+        with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, max(1, len(model_ids)))) as pool:
+            results = list(pool.map(_run, model_ids))
+
+        for model_id, res in zip(model_ids, results):
+            msg = ChatMessage(
+                session_id=session_id,
+                turn_index=turn_index,
+                role="assistant",
+                model_config_id=model_id,
+                content=res["content"],
+                reasoning=res.get("reasoning"),
+                prompt_tokens=int((res.get("usage") or {}).get("prompt_tokens") or 0),
+                completion_tokens=int((res.get("usage") or {}).get("completion_tokens") or 0),
+                duration_ms=res.get("duration_ms"),
+                error=res.get("error"),
+            )
+            db.add(msg)
+        db.commit()
+    except Exception:  # noqa: BLE001 后台线程异常只记日志，避免影响前端轮询
+        logger.exception("multi-chat 流式轮次后台线程异常 session=%s", session_id)
+    finally:
+        with _LIVE_LOCK:
+            state = _LIVE.get(session_id)
+            if state is not None:
+                state["status"] = "done"
+        db.close()
+
+
+def _build_messages_from_snapshot(snapshot: dict, model_id: int) -> List[dict]:
+    """快照重建「该模型视角」的消息数组（与 _build_model_messages 同语义）。"""
+    messages: List[dict] = []
+    system_prompt = (snapshot.get("system_prompt") or "").strip()
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    turns: Dict[int, Dict[str, Optional[str]]] = {}
+    for msg in snapshot["history"]:
+        slot = turns.setdefault(msg["turn_index"], {"user": None, "assistant": None})
+        if msg["role"] == "user":
+            slot["user"] = msg["content"] or ""
+        elif msg["model_config_id"] == model_id and msg["role"] == "assistant":
+            slot["assistant"] = msg["content"] or ""
+    for turn_index in sorted(turns)[-MAX_HISTORY_TURNS:]:
+        slot = turns[turn_index]
+        if slot["user"] is not None:
+            messages.append({"role": "user", "content": slot["user"]})
+        if slot["assistant"]:
+            messages.append({"role": "assistant", "content": slot["assistant"]})
+    messages.append({"role": "user", "content": snapshot["text"]})
+    return messages
 
 
 def send_message(db: Session, session_id: int, content: str,

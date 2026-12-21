@@ -949,15 +949,43 @@ export interface ChatSessionDetail extends ChatSession {
   messages: ChatMessage[]
 }
 
-/** POST /api/chat/sessions/{id}/messages ????? user ?? + ??????? */
+/** POST /api/chat/sessions/{id}/messages 返回：本轮 turn_index + user 消息 + live 快照 */
 export interface ChatSendResult {
   turn_index: number
   user_message: ChatMessage
-  replies: ChatMessage[]
+  /** 本轮实时流式状态快照（随后轮询 /live 取增量） */
+  live?: ChatLiveState | null
+  /** 兼容：同步模式（旧版）返回的回复数组 */
+  replies?: ChatMessage[]
 }
 
 /** GET /api/chat/meta ??? */
 export interface ChatMeta {
   reasoning_effort_options: string[]
   max_models: number
+}
+
+
+/** ??????????????????GET /api/chat/sessions/{id}/live? */
+export interface ChatLiveModel {
+  model_config_id: number
+  model_name?: string | null
+  /** ???????? */
+  content: string
+  /** ?????????? */
+  reasoning: string
+  /** pending | streaming | done | error */
+  status: string
+  error?: string | null
+  duration_ms?: number | null
+  completion_tokens?: number | null
+}
+
+/** ??????????????? */
+export interface ChatLiveState {
+  turn_index: number
+  /** running | done */
+  status: string
+  started_at?: string | null
+  models: ChatLiveModel[]
 }
