@@ -42,6 +42,7 @@ import type {
   ModelConfig,
 } from "@/api/types"
 import { PageHeader } from "@/components/layout/PageHeader"
+import { MarkdownView } from "@/components/chat/MarkdownView"
 import { EmptyStateCard } from "@/components/shared/display"
 import { REASONING_EFFORT_OPTIONS } from "@/components/shared/reasoningEffort"
 import { Badge } from "@/components/ui/badge"
@@ -176,16 +177,16 @@ function ReasoningBlock({ text, streaming }: { text: string; streaming?: boolean
   )
 }
 
-/** 一条消息气泡（user / assistant），含思考过程折叠块 */
+/** 一条消息气泡（user / assistant），含思考过程折叠块；助手消息用 Markdown 渲染 */
 function MessageBubble({ message }: { message: ChatMessage }) {
   const isUser = message.role === "user"
   return (
     <div className={cn("flex flex-col gap-1", isUser ? "items-end" : "items-start")}>
       <div
         className={cn(
-          "max-w-[95%] whitespace-pre-wrap break-words rounded-lg px-3 py-2 text-sm leading-relaxed",
+          "max-w-[95%] break-words rounded-lg px-3 py-2 text-sm leading-relaxed",
           isUser
-            ? "bg-primary text-primary-foreground"
+            ? "whitespace-pre-wrap bg-primary text-primary-foreground"
             : message.error
               ? "border border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400"
               : "border bg-muted/60"
@@ -194,8 +195,10 @@ function MessageBubble({ message }: { message: ChatMessage }) {
         {message.reasoning ? <ReasoningBlock text={message.reasoning} /> : null}
         {message.error ? (
           <span>调用失败：{message.error}</span>
-        ) : (
+        ) : isUser ? (
           message.content || "（空回复）"
+        ) : (
+          <MarkdownView content={message.content || "（空回复）"} />
         )}
       </div>
       <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
@@ -216,7 +219,7 @@ function LiveBubble({ entry }: { entry: ChatLiveModel }) {
     <div className="flex flex-col gap-1 items-start">
       <div
         className={cn(
-          "max-w-[95%] w-full whitespace-pre-wrap break-words rounded-lg border px-3 py-2 text-sm leading-relaxed",
+          "max-w-[95%] w-full break-words rounded-lg border px-3 py-2 text-sm leading-relaxed",
           entry.error ? "border-red-500/40 bg-red-500/10 text-red-600 dark:text-red-400" : "bg-muted/60"
         )}
       >
@@ -224,12 +227,12 @@ function LiveBubble({ entry }: { entry: ChatLiveModel }) {
         {entry.error ? (
           <span>调用失败：{entry.error}</span>
         ) : hasContent ? (
-          <span>
-            {entry.content}
+          <div>
+            <MarkdownView content={entry.content} />
             {running && (
               <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-foreground/70 align-baseline" aria-hidden="true" />
             )}
-          </span>
+          </div>
         ) : running ? (
           <span className="inline-flex items-center gap-1.5 text-muted-foreground">
             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
@@ -245,6 +248,130 @@ function LiveBubble({ entry }: { entry: ChatLiveModel }) {
         {entry.completion_tokens != null && <span>{entry.completion_tokens} tok</span>}
       </div>
     </div>
+  )
+}
+
+/**
+ * 单个模型的对话列：独立滚动容器 + 新内容输出时自动滚到最下方
+ * （用户手动上滚后暂停自动跟随，出现「↓ 回到底部」按钮，点击恢复）。
+ */
+function ChatColumn({
+  model,
+  items,
+  liveEntry,
+  pendingUser,
+}: {
+  model: ModelConfig
+  items: ChatMessage[]
+  liveEntry?: ChatLiveModel
+  pendingUser: string | null
+}) {
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+  /** 内容包裹层（ResizeObserver 观察其高度变化：mermaid 图片等异步撑高也能跟到底） */
+  const contentRef = useRef<HTMLDivElement | null>(null)
+  /** 是否跟随到底部（用户上滚后为 false，不再自动滚动） */
+  const followRef = useRef(true)
+  const [atBottom, setAtBottom] = useState(true)
+
+  /** 内容签名：新消息 / 流式增量 / 待发消息变化时都变 → 触发滚动 */
+  const signature = useMemo(() => {
+    const last = items[items.length - 1]
+    return [
+      items.length,
+      last?.id ?? "",
+      last?.content?.length ?? 0,
+      last?.reasoning?.length ?? 0,
+      liveEntry?.content?.length ?? 0,
+      liveEntry?.reasoning?.length ?? 0,
+      liveEntry?.status ?? "",
+      pendingUser?.length ?? 0,
+    ].join("|")
+  }, [items, liveEntry, pendingUser])
+
+  const scrollToBottom = useCallback(() => {
+    const el = scrollRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [])
+
+  // 内容变化 → 若在跟随态则滚到底（用即时滚动避免平滑动画中途被 onScroll 误判）
+  useEffect(() => {
+    if (followRef.current) scrollToBottom()
+  }, [signature, scrollToBottom])
+
+  // 观察内容高度变化（mermaid svg / 图片 / iframe 异步撑高）→ 跟随时保持贴底
+  useEffect(() => {
+    const el = contentRef.current
+    if (!el || typeof ResizeObserver === "undefined") return
+    const ro = new ResizeObserver(() => {
+      if (followRef.current) scrollToBottom()
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [scrollToBottom])
+
+  // 首次装载 / 切换会话时直接到底
+  useEffect(() => {
+    followRef.current = true
+    setAtBottom(true)
+    scrollToBottom()
+  }, [model.id, scrollToBottom])
+
+  const handleScroll = () => {
+    const el = scrollRef.current
+    if (!el) return
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40
+    followRef.current = nearBottom
+    setAtBottom(nearBottom)
+  }
+
+  return (
+    <Card className="flex min-h-[420px] min-w-0 flex-col overflow-hidden">
+      <div className="flex items-center gap-2 border-b bg-muted/40 px-3 py-2">
+        <Badge variant="secondary" className="max-w-full truncate font-medium">{model.name}</Badge>
+        <span className="truncate text-xs text-muted-foreground">{model.model_id}</span>
+      </div>
+      <div className="relative min-h-0 flex-1">
+        <CardContent
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="h-full overflow-y-auto p-3"
+          style={{ maxHeight: "56vh" }}
+        >
+          <div ref={contentRef} className="space-y-2">
+            {items.length === 0 && !liveEntry && !pendingUser ? (
+              <p className="text-xs text-muted-foreground">还没有消息，发送第一条提问开始吧。</p>
+            ) : (
+              <>
+                {items.map(msg => <MessageBubble key={msg.id} message={msg} />)}
+                {pendingUser && (
+                  <div className="flex flex-col items-end">
+                    <div className="max-w-[95%] whitespace-pre-wrap break-words rounded-lg bg-primary px-3 py-2 text-sm leading-relaxed text-primary-foreground">
+                      {pendingUser}
+                    </div>
+                  </div>
+                )}
+                {liveEntry && <LiveBubble key={`live-${liveEntry.model_config_id}`} entry={liveEntry} />}
+              </>
+            )}
+          </div>
+        </CardContent>
+        {!atBottom && (
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            className="absolute bottom-2 right-2 h-7 rounded-full px-2.5 text-xs shadow"
+            onClick={() => {
+              followRef.current = true
+              scrollToBottom()
+              setAtBottom(true)
+            }}
+          >
+            ↓ 回到底部
+          </Button>
+        )}
+      </div>
+    </Card>
   )
 }
 
@@ -280,8 +407,6 @@ export default function MultiChatPage() {
   const [systemPrompt, setSystemPrompt] = useState<string>("")
   const [metaEfforts, setMetaEfforts] = useState<string[]>([])
   const [savingParams, setSavingParams] = useState(false)
-
-  const scrollRef = useRef<HTMLDivElement | null>(null)
 
   const modelById = useMemo(() => {
     const map = new Map<number, ModelConfig>()
@@ -354,14 +479,6 @@ export default function MultiChatPage() {
       cancelled = true
     }
   }, [activeId])
-
-  /** 滚到底（新消息时） */
-  useEffect(() => {
-    const el = scrollRef.current
-    if (el) {
-      el.scrollTop = el.scrollHeight
-    }
-  }, [detail?.messages?.length])
 
   /** 把当前参数控件值组装成 params 对象 */
   const buildParams = (): ChatSessionParams => {
@@ -708,32 +825,13 @@ export default function MultiChatPage() {
                   {columnsData.map(({ model, items }) => {
                     const liveEntry = liveByModel.get(model.id)
                     return (
-                      <Card key={model.id} className="flex min-h-[420px] min-w-0 flex-col overflow-hidden">
-                        <div className="flex items-center gap-2 border-b bg-muted/40 px-3 py-2">
-                          <Badge variant="secondary" className="max-w-full truncate font-medium">{model.name}</Badge>
-                          <span className="truncate text-xs text-muted-foreground">{model.model_id}</span>
-                        </div>
-                        <CardContent
-                          className="flex-1 space-y-2 overflow-y-auto p-3"
-                          style={{ maxHeight: "56vh" }}
-                        >
-                          {items.length === 0 && !liveEntry && !pendingUser ? (
-                            <p className="text-xs text-muted-foreground">还没有消息，发送第一条提问开始吧。</p>
-                          ) : (
-                            <>
-                              {items.map(msg => <MessageBubble key={msg.id} message={msg} />)}
-                              {pendingUser && (
-                                <div className="flex flex-col items-end">
-                                  <div className="max-w-[95%] whitespace-pre-wrap break-words rounded-lg bg-primary px-3 py-2 text-sm leading-relaxed text-primary-foreground">
-                                    {pendingUser}
-                                  </div>
-                                </div>
-                              )}
-                              {liveEntry && <LiveBubble key={`live-${liveEntry.model_config_id}`} entry={liveEntry} />}
-                            </>
-                          )}
-                        </CardContent>
-                      </Card>
+                      <ChatColumn
+                        key={model.id}
+                        model={model}
+                        items={items}
+                        liveEntry={liveEntry}
+                        pendingUser={pendingUser}
+                      />
                     )
                   })}
                 </div>

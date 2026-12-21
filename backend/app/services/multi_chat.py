@@ -167,6 +167,7 @@ def delete_session(db: Session, session_id: int) -> bool:
     db.query(ChatMessage).filter(ChatMessage.session_id == session_id).delete(synchronize_session=False)
     db.delete(session)
     db.commit()
+    clear_live_state(session_id)
     return True
 
 

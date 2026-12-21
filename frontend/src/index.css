@@ -111,3 +111,31 @@
       sans-serif;
   }
 }
+
+/* 聊天 Markdown 正文：段间距 + 首尾去边距（内部组件另有细粒度 class） */
+@layer components {
+  .md-body > :first-child {
+    margin-top: 0;
+  }
+  .md-body > :last-child {
+    margin-bottom: 0;
+  }
+  .md-body p {
+    margin: 0.35rem 0;
+  }
+  .md-body p:first-child {
+    margin-top: 0;
+  }
+  .md-body p:last-child {
+    margin-bottom: 0;
+  }
+  .md-body strong {
+    font-weight: 600;
+  }
+  .md-body code {
+    word-break: break-word;
+  }
+  .md-body .mermaid-svg svg {
+    display: block;
+  }
+}
