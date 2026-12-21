@@ -88,5 +88,14 @@ def _ensure_schema_upgrades(target_engine=None):
         if case_columns and "error_class" not in case_columns:
             conn.execute(text("ALTER TABLE case_runs ADD COLUMN error_class TEXT NOT NULL DEFAULT 'none'"))
             logger.info("已迁移: case_runs 表补充 error_class 列")
+        # 迭代升级：model_configs 补充上下文窗口/最大输出列（旧数据为 NULL = 自动）
+        model_columns = {row[1] for row in conn.execute(text("PRAGMA table_info(model_configs)"))}
+        if model_columns:
+            if "context_length" not in model_columns:
+                conn.execute(text("ALTER TABLE model_configs ADD COLUMN context_length INTEGER"))
+                logger.info("已迁移: model_configs 表补充 context_length 列")
+            if "max_output_tokens" not in model_columns:
+                conn.execute(text("ALTER TABLE model_configs ADD COLUMN max_output_tokens INTEGER"))
+                logger.info("已迁移: model_configs 表补充 max_output_tokens 列")
         for name, ddl in _EXTRA_INDEXES:
             conn.execute(text(ddl))

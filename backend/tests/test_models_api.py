@@ -144,3 +144,79 @@ def test_test_endpoint_missing_model_http_200(client, monkeypatch):
     resp = client.post(f"{BASE}/99999/test")
     assert resp.status_code == 200
     assert resp.json()["code"] == 1
+
+
+# ---------------------------------------------------------------------
+# 供应商模型自动列举 + 批量创建
+# ---------------------------------------------------------------------
+
+
+class _FakeRemoteModels:
+    """模拟 OpenAI 客户端 models.list()（返回带 id 的对象）。"""
+
+    def __init__(self, ids):
+        self._ids = ids
+
+    def list(self):
+        return [type("M", (), {"id": i})() for i in self._ids]
+
+
+class _FakeRemoteClient:
+    def __init__(self, ids):
+        self.models = type("Models", (), {"list": lambda self: _FakeRemoteModels(ids).list()})()
+
+
+def test_remote_list_returns_sorted_ids(client, monkeypatch):
+    """POST /remote-list：拉取网关模型列表并排序返回。"""
+    import app.api.models as models_api
+
+    monkeypatch.setattr(models_api, "OpenAI",
+                        lambda **kwargs: _FakeRemoteClient(["model-b", "model-a", "model-c"]))
+    body = client.post(f"{BASE}/remote-list", json={
+        "base_url": "https://gw.example/v1", "api_key": "sk-x"}).json()
+    assert body["code"] == 0
+    assert body["data"]["items"] == ["model-a", "model-b", "model-c"]
+
+
+def test_remote_list_failure_readable(client, monkeypatch):
+    """网关不可达：返回可读失败（code=1），不抛 500。"""
+    import app.api.models as models_api
+
+    def _boom(**kwargs):
+        raise ConnectionError("connection refused")
+
+    monkeypatch.setattr(models_api, "OpenAI", _boom)
+    body = client.post(f"{BASE}/remote-list", json={
+        "base_url": "https://bad.example/v1"}).json()
+    assert body["code"] == 1
+    assert "获取模型列表失败" in body["message"]
+
+
+def test_batch_create_models(client):
+    """POST /batch：一次创建多个模型；重名/同地址同模型跳过。"""
+    body = client.post(f"{BASE}/batch", json={
+        "base_url": "https://gw.example/v1", "api_key": "sk-batch",
+        "model_ids": ["m1", "m2", "m1"],
+        "concurrency": 3, "timeout": 300, "temperature": 0.7,
+        "context_length": 262144, "max_output_tokens": 65536,
+    }).json()
+    assert body["code"] == 0
+    data = body["data"]
+    assert [m["model_id"] for m in data["created"]] == ["m1", "m2"]
+    assert data["created"][0]["name"] == "m1"
+    assert data["created"][0]["context_length"] == 262144
+    assert data["created"][0]["max_output_tokens"] == 65536
+    assert data["created"][0]["api_key"] == "sk-***atch"
+    # 重复 model_id（同名）被跳过
+    assert len(data["skipped"]) == 1
+    assert data["skipped"][0]["model_id"] == "m1"
+    assert "已存在" in data["skipped"][0]["reason"]
+
+    # 再次批量：同名（name 默认取 model_id）跳过，不同 model_id 正常创建
+    again = client.post(f"{BASE}/batch", json={
+        "base_url": "https://gw.example/v1", "model_ids": ["m2", "m3"]}).json()
+    assert [m["model_id"] for m in again["data"]["created"]] == ["m3"]
+    assert again["data"]["skipped"][0]["reason"] == "名称已存在"
+
+    listed = client.get(BASE).json()["data"]
+    assert sorted(m["model_id"] for m in listed) == ["m1", "m2", "m3"]

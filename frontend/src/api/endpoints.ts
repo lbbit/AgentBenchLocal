@@ -14,9 +14,13 @@ import type {
   HealthInfo,
   ImportResult,
   ModelConfig,
+  ModelBatchPayload,
+  ModelBatchResult,
   ModelTestResult,
   ModelTrendPoint,
   ModelUpsertPayload,
+  RemoteModelListPayload,
+  RemoteModelListResult,
   EvalTemplate,
   Page,
   Question,
@@ -41,6 +45,7 @@ import type {
   TemplateCreatePayload,
   DashboardSummary,
   CaseDiagnostics,
+  CaseStreamInfo,
   FrameManifestItem,
   AiChatMessage,
   AiChatResult,
@@ -154,6 +159,15 @@ export const testModel = (id: number): Promise<ModelTestResult> =>
 export const testModelUnsaved = (payload: ModelUpsertPayload): Promise<ModelTestResult> =>
   http.post<ModelTestResult>("/models/test", payload)
 
+/** POST /api/models/remote-list 拉取网关可用模型列表（GET {base_url}/models） */
+export const listRemoteModels = (
+  payload: RemoteModelListPayload
+): Promise<RemoteModelListResult> => http.post<RemoteModelListResult>("/models/remote-list", payload)
+
+/** POST /api/models/batch 一个供应商批量创建多个模型配置 */
+export const batchCreateModels = (payload: ModelBatchPayload): Promise<ModelBatchResult> =>
+  http.post<ModelBatchResult>("/models/batch", payload)
+
 /* ============================== 评测任务 tasks ============================== */
 
 /** POST /api/tasks 创建任务并生成 case_runs（每模型×每题一条） */
@@ -236,6 +250,10 @@ export const getCase = (id: number): Promise<CaseDetail> => http.get<CaseDetail>
 /** GET /api/cases/{id}/steps 步骤日志按 step_index 升序（回放数据源） */
 export const getCaseSteps = (id: number): Promise<StepLog[]> =>
   http.get<StepLog[]>(`/cases/${id}/steps`)
+
+/** GET /api/cases/{id}/stream 用例流式输出日志（webdev 思考/输出过程实时落盘） */
+export const getCaseStream = (id: number): Promise<CaseStreamInfo> =>
+  http.get<CaseStreamInfo>(`/cases/${id}/stream`)
 
 /* ============================== 打分 scores ============================== */
 

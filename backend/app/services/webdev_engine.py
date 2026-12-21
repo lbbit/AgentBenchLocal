@@ -60,6 +60,75 @@ def work_html_path(case_run_id: int) -> Path:
     return config.WEBDEV_WORKS_DIR / f"case_{case_run_id}.html"
 
 
+def stream_log_path(case_run_id: int) -> Path:
+    """用例流式输出日志路径（LLM 思考/正文增量实时追加，前端轮询展示）。"""
+    return config.WEBDEV_WORKS_DIR / f"case_{case_run_id}.stream.txt"
+
+
+def read_stream_log(case_run_id: int) -> Optional[str]:
+    """读取用例流式输出日志（无文件返回 None）。"""
+    path = stream_log_path(case_run_id)
+    if not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+class StreamLogWriter:
+    """流式输出落盘器：LLM 增量（思考/正文）实时写入 stream 文件。
+
+    作为 llm_client.chat 的 on_delta 回调使用；按 kind 切换自动插入分段标记，
+    前端轮询该文件即可在成品 HTML 生成前看到模型的思考与输出过程。
+    """
+
+    def __init__(self, path: Path):
+        self._path = path
+        self._fh = None
+        self._last_kind: Optional[str] = None
+
+    def start(self) -> None:
+        """开始新一轮记录（覆盖旧日志）。"""
+        self.close()
+        try:
+            self._fh = self._path.open("w", encoding="utf-8")
+        except OSError:
+            self._fh = None
+        self._last_kind = None
+
+    def header(self, text: str) -> None:
+        """写入轮次分隔标题。"""
+        self._write(f"\n\n===== {text} =====\n")
+
+    def __call__(self, text: str, kind: str) -> None:
+        """on_delta 回调入口：kind 为 "reasoning"（思考）/"content"（正文）。"""
+        if self._last_kind is not None and kind != self._last_kind:
+            # 思考→正文切换时插入分隔，便于阅读
+            self._write("\n\n〔思考结束，开始输出〕\n\n")
+        elif kind == "reasoning" and self._last_kind is None:
+            self._write("〔思考过程〕\n")
+        self._last_kind = kind
+        self._write(text)
+
+    def _write(self, text: str) -> None:
+        if self._fh is None or not text:
+            return
+        try:
+            self._fh.write(text)
+            self._fh.flush()  # 每块即刷，前端轮询即时可见
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+
+
 def read_work_html(case_run_id: int) -> Optional[str]:
     """读取用例当前成品 HTML（无文件返回 None）。"""
     path = work_html_path(case_run_id)
@@ -172,18 +241,25 @@ WEBDEV_MIN_REQUEST_TIMEOUT = 900
 WEBDEV_MAX_COMPLETION_TOKENS = 200000
 
 
-def _chat(model_cfg, messages: List[dict], cfg: WebDevConfig, usage: Dict[str, int]) -> tuple:
-    """单轮 LLM 调用：返回 (response, duration_ms)，累计 usage。"""
+def _chat(model_cfg, messages: List[dict], cfg: WebDevConfig, usage: Dict[str, int],
+          on_delta=None) -> tuple:
+    """单轮 LLM 调用：返回 (response, duration_ms)，累计 usage。
+
+    on_delta(text, kind)：流式增量回调，透传给 llm_client 用于实时日志。
+    """
     started = time.monotonic()
     model_timeout = getattr(model_cfg, "timeout", None) or 0
     request_timeout = max(model_timeout, cfg.time_budget_seconds, WEBDEV_MIN_REQUEST_TIMEOUT)
+    # 单次输出上限：优先用模型配置的 max_output_tokens；未配置时用引擎默认
+    # （200000，给思考型模型的思考 token 留足配额，见下方常量说明）
+    completion_tokens = getattr(model_cfg, "max_output_tokens", None) or WEBDEV_MAX_COMPLETION_TOKENS
     try:
         # 流式 + 单次尝试用满预算：整页生成本就耗时数分钟，且思考型模型
         # 首内容前有长静默期，拆分预算重试只会制造误超时（用例级重试兜底）
         response = llm_client.chat(model_cfg, messages, temperature=cfg.temperature,
                                    timeout=request_timeout, stream=True,
-                                   max_tokens=WEBDEV_MAX_COMPLETION_TOKENS,
-                                   max_attempts=1)
+                                   max_tokens=completion_tokens,
+                                   max_attempts=1, on_delta=on_delta)
     except llm_client.LLMError as exc:
         # 与 agent_engine 相同的异常映射（网络/认证/限流 → EngineError 子类）
         from .agent_engine import (
@@ -225,13 +301,15 @@ def run_webdev_case(question, model_cfg, agent_config, case_run_id: int,
     if not prompt:
         raise EngineError("题目提示词为空，无法生成网页")
 
-    # 重跑幂等：清掉旧成品
+    # 重跑幂等：清掉旧成品与旧流式日志
     artifact = work_html_path(case_run_id)
     if artifact.exists():
         try:
             artifact.unlink()
         except OSError:
             logger.warning("旧成品删除失败 case=%s", case_run_id)
+    stream = StreamLogWriter(stream_log_path(case_run_id))
+    stream.start()
 
     steps: List[dict] = []
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
@@ -247,58 +325,63 @@ def run_webdev_case(question, model_cfg, agent_config, case_run_id: int,
     ]
 
     html: Optional[str] = None
-    for round_no in range(1, cfg.max_rounds + 1):
-        if cancel_check is not None and cancel_check():
-            raise CaseCancelled("用例已取消")
-        if time.monotonic() > deadline:
-            raise TimeoutError(f"前端开发超出时间预算 {cfg.time_budget_seconds}s")
-
-        response, duration_ms = _chat(model_cfg, messages, cfg, usage)
-        content = (response.get("content") or "").strip()
-        tokens = int((response.get("usage") or {}).get("completion_tokens") or 0)
-
-        extracted = extract_html(content)
-        if extracted is None:
-            # 首轮拿不到 HTML 直接失败；改进轮拿不到则沿用上一版
-            if html is None:
-                hint = ""
-                if response.get("finish_reason") == "length":
-                    hint = ("；输出被 max_tokens 截断（思考型模型的思考 token 也计入配额），"
-                            "请增大 max_tokens 上限或更换模型")
-                raise EngineError(
-                    f"第 {round_no} 轮模型未返回有效 HTML（响应 {len(content)} 字符）{hint}")
-            _record(steps, step_logger, type="system",
-                    content=f"第 {round_no} 轮未返回有效 HTML，沿用上一版",
-                    duration_ms=duration_ms)
-            messages.append({"role": "assistant", "content": content[:4000]})
-            continue
-
-        thought = content[:_CODE_PREVIEW_CHARS]
-        _record(steps, step_logger, type="thought",
-                content=f"第 {round_no} 轮生成：{thought}…",
-                duration_ms=duration_ms, tokens=tokens,
-                round=round_no)
-
-        html = extracted
-        # 每轮即时落盘：竞技场轮询该文件即可看到开发过程
-        try:
-            artifact.write_text(html, encoding="utf-8")
-        except OSError as exc:
-            raise EngineError(f"成品写入失败: {exc}") from exc
-
-        _record(steps, step_logger, type="code",
-                content=f"第 {round_no} 轮 HTML 已生成（{len(html)} 字符），预览：{html[:_CODE_PREVIEW_CHARS]}…",
-                round=round_no, chars=len(html),
-                artifact=str(artifact.name))
-        messages.append({"role": "assistant", "content": content})
-
-        if round_no < cfg.max_rounds:
+    try:
+        for round_no in range(1, cfg.max_rounds + 1):
             if cancel_check is not None and cancel_check():
                 raise CaseCancelled("用例已取消")
             if time.monotonic() > deadline:
-                break
-            messages.append({"role": "user", "content": REVIEW_PROMPT_TEMPLATE.format(
-                html=html[:60000])})
+                raise TimeoutError(f"前端开发超出时间预算 {cfg.time_budget_seconds}s")
+
+            stream.header(f"第 {round_no} 轮生成")
+            response, duration_ms = _chat(model_cfg, messages, cfg, usage, on_delta=stream)
+            content = (response.get("content") or "").strip()
+            tokens = int((response.get("usage") or {}).get("completion_tokens") or 0)
+
+            extracted = extract_html(content)
+            if extracted is None:
+                # 首轮拿不到 HTML 直接失败；改进轮拿不到则沿用上一版
+                if html is None:
+                    hint = ""
+                    if response.get("finish_reason") == "length":
+                        hint = ("；输出被 max_tokens 截断（思考型模型的思考 token 也计入配额），"
+                                "请增大 max_tokens 上限或更换模型")
+                    raise EngineError(
+                        f"第 {round_no} 轮模型未返回有效 HTML（响应 {len(content)} 字符）{hint}")
+                _record(steps, step_logger, type="system",
+                        content=f"第 {round_no} 轮未返回有效 HTML，沿用上一版",
+                        duration_ms=duration_ms)
+                messages.append({"role": "assistant", "content": content[:4000]})
+                continue
+
+            thought = content[:_CODE_PREVIEW_CHARS]
+            _record(steps, step_logger, type="thought",
+                    content=f"第 {round_no} 轮生成：{thought}…",
+                    duration_ms=duration_ms, tokens=tokens,
+                    round=round_no)
+
+            html = extracted
+            # 每轮即时落盘：竞技场轮询该文件即可看到开发过程
+            try:
+                artifact.write_text(html, encoding="utf-8")
+            except OSError as exc:
+                raise EngineError(f"成品写入失败: {exc}") from exc
+
+            _record(steps, step_logger, type="code",
+                    content=f"第 {round_no} 轮 HTML 已生成（{len(html)} 字符），预览：{html[:_CODE_PREVIEW_CHARS]}…",
+                    round=round_no, chars=len(html),
+                    artifact=str(artifact.name))
+            messages.append({"role": "assistant", "content": content})
+
+            if round_no < cfg.max_rounds:
+                if cancel_check is not None and cancel_check():
+                    raise CaseCancelled("用例已取消")
+                if time.monotonic() > deadline:
+                    break
+                stream.header(f"第 {round_no} 轮自审改进")
+                messages.append({"role": "user", "content": REVIEW_PROMPT_TEMPLATE.format(
+                    html=html[:60000])})
+    finally:
+        stream.close()
 
     final_answer = (
         f"网页作品已生成：{len(html or '')} 字符，{cfg.max_rounds} 轮生成/自审，"

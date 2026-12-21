@@ -23,11 +23,18 @@ from app.services.scheduler import Scheduler, recount_task_progress
 
 @pytest.fixture()
 def fast_settings():
-    """快速轮询 + 全局并发默认值，保证测试节奏。"""
+    """快速轮询 + 全局并发默认值 + 关闭资源保护暂停，保证测试节奏。
+
+    资源保护阈值置 100：调度类测试只验证并发/重试/状态机逻辑，不应因
+    测试机自身内存/CPU 短时偏高（如 92%）触发暂停派发而导致超时抖动；
+    资源保护本身的行为由 test_resource_pause_blocks_dispatch 单独验证。
+    """
     db = SessionLocal()
     try:
         db.merge(Setting(key="poll_interval", value=json.dumps(0.05)))
         db.merge(Setting(key="max_global_concurrency", value=json.dumps(8)))
+        db.merge(Setting(key="cpu_pause_threshold", value=json.dumps(100)))
+        db.merge(Setting(key="mem_pause_threshold", value=json.dumps(100)))
         db.commit()
     finally:
         db.close()
@@ -605,7 +612,14 @@ def test_resource_monitor_samples_history(sched, monkeypatch):
 
 def test_resource_pause_blocks_dispatch(sched, monkeypatch):
     """CPU 超阈值暂停派发（不杀运行中），恢复后自动继续。"""
+    # 夹具默认关闭资源保护（阈值 100）；本测试专门验证保护行为，恢复默认阈值
     db = SessionLocal()
+    try:
+        db.merge(Setting(key="cpu_pause_threshold", value=json.dumps(90)))
+        db.merge(Setting(key="mem_pause_threshold", value=json.dumps(85)))
+        db.commit()
+    finally:
+        db.close()
     try:
         question = make_question(db, "资源题")
         model = make_model(db, "资源模型")

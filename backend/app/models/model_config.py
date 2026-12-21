@@ -27,6 +27,12 @@ class ModelConfig(Base):
     timeout: Mapped[int] = mapped_column(Integer, default=180, nullable=False)
     temperature: Mapped[float] = mapped_column(Float, default=0.2, nullable=False)
     max_tokens: Mapped[int] = mapped_column(Integer, default=2048, nullable=False)
+    # 模型上下文窗口（token 数，如 262144）；NULL = 未知（按 131072 兜底）。
+    # 用途：Agent 上下文自动压缩阈值（80%）与 400 超长降档的档位推导
+    context_length: Mapped[Optional[int]] = mapped_column(Integer)
+    # 单次回复最大输出 token（如 65536）；NULL = 自动
+    # （网页开发引擎用 200000，普通对话用 max_tokens）
+    max_output_tokens: Mapped[Optional[int]] = mapped_column(Integer)
     # 其他推理参数，TEXT 存 JSON
     extra: Mapped[Optional[str]] = mapped_column(Text)
     # unknown/ok/error（连通性测试结果）

@@ -297,3 +297,139 @@ def test_step_logger_exception_ignored(mock_chat):
 
     result = run_case(FakeQuestion(), FakeModel(), {"max_steps": 2}, step_logger=bad_logger)
     assert result.final_answer == "2"
+
+# ---------------------------------------------------------------------
+# 上下文自动压缩（长任务支持）：超窗口 80% 触发 LLM 摘要压缩
+# ---------------------------------------------------------------------
+
+
+class CompressModel(FakeModel):
+    """带 context_length 的模型配置（压缩阈值判断依据）。"""
+
+    def __init__(self, context_length=1000):
+        super().__init__()
+        self.context_length = context_length
+
+
+def _long_messages(n=12):
+    """构造 system + 多条历史消息（触发压缩的最小消息数）。"""
+    messages = [{"role": "system", "content": "系统提示"}]
+    for i in range(n - 1):
+        messages.append({"role": "user", "content": f"历史消息 {i} " + "x" * 50})
+    return messages
+
+
+def test_maybe_compress_context_skipped_below_threshold():
+    """未超阈值（80%）：不压缩，消息原样保留。"""
+    messages = _long_messages()
+    before = [dict(m) for m in messages]
+    steps = []
+    triggered = agent_engine.maybe_compress_context(
+        FakeModel(), messages, last_prompt_tokens=100, steps=steps, step_logger=None,
+        usage={"prompt_tokens": 0, "completion_tokens": 0})
+    assert triggered is False
+    assert messages == before
+    assert steps == []
+
+
+def test_maybe_compress_context_llm_summary(monkeypatch):
+    """超阈值：LLM 摘要中段历史 + 保留 system 与最近消息，原地替换。"""
+    summary_calls = []
+
+    def fake_compress_chat(model_cfg, messages, **kwargs):
+        summary_calls.append(messages)
+        return {
+            "content": "任务目标：计算；已完成：步骤1；未完成：步骤2",
+            "tool_calls": None,
+            "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+            "finish_reason": "stop",
+            "raw": None,
+        }
+
+    monkeypatch.setattr(agent_engine.llm_client, "chat", fake_compress_chat)
+    messages = _long_messages()
+    steps = []
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    triggered = agent_engine.maybe_compress_context(
+        CompressModel(context_length=1000), messages, last_prompt_tokens=900,
+        steps=steps, step_logger=None, usage=usage)
+    assert triggered is True
+    # 结构：system + 压缩说明(user) + 最近 COMPRESS_KEEP_RECENT 条
+    assert len(messages) == 2 + agent_engine.COMPRESS_KEEP_RECENT
+    assert messages[0]["role"] == "system"
+    assert messages[1]["role"] == "user"
+    assert "上下文自动压缩" in messages[1]["content"]
+    assert "任务目标：计算" in messages[1]["content"]
+    # 最近消息保留在尾部
+    assert messages[-1]["content"].startswith("历史消息 10")
+    # 留痕一步 + 压缩调用自身 token 计入 usage
+    assert len(steps) == 1 and steps[0]["type"] == "system"
+    assert "上下文自动压缩" in steps[0]["content"]
+    assert usage == {"prompt_tokens": 50, "completion_tokens": 20}
+    # 摘要调用收到中段历史
+    assert len(summary_calls) == 1
+
+
+def test_maybe_compress_context_fallback_truncation(monkeypatch):
+    """摘要调用失败：降级为直接截断，不抛异常、消息仍被收缩。"""
+    def broken_chat(model_cfg, messages, **kwargs):
+        raise agent_engine.llm_client.LLMError("api", "摘要模型挂了")
+
+    monkeypatch.setattr(agent_engine.llm_client, "chat", broken_chat)
+    messages = _long_messages()
+    steps = []
+    triggered = agent_engine.maybe_compress_context(
+        CompressModel(context_length=1000), messages, last_prompt_tokens=900,
+        steps=steps, step_logger=None, usage={"prompt_tokens": 0, "completion_tokens": 0})
+    assert triggered is True
+    assert len(messages) == 2 + agent_engine.COMPRESS_KEEP_RECENT
+    assert "已因超出上下文窗口被截断" in messages[1]["content"]
+    assert steps[0]["type"] == "system"
+
+
+def test_maybe_compress_context_keeps_tool_pairing():
+    """保留段以 tool 消息开头时切分点前移，保证 tool_calls/tool 配对完整。"""
+    messages = _long_messages(12)
+    # 尾部构造 assistant(tool_calls) + tool 响应（切分点默认落在 tool 上）
+    messages[-2] = {"role": "assistant", "content": None,
+                    "tool_calls": [{"id": "c1", "type": "function",
+                                    "function": {"name": "calc", "arguments": "{}"}}]}
+    messages[-1] = {"role": "tool", "tool_call_id": "c1", "content": "结果"}
+    cut = agent_engine._adjust_cut_index(messages, len(messages) - agent_engine.COMPRESS_KEEP_RECENT)
+    assert messages[cut].get("role") != "tool"
+
+
+def test_run_case_compresses_when_context_grows(mock_chat, monkeypatch):
+    """端到端：多轮工具调用中 prompt_tokens 超阈值 → 触发压缩后继续执行。
+
+    消息数需达到压缩门槛（len-keep>1），故先走 3 轮工具调用积累到 8 条消息；
+    第 3 轮响应 prompt_tokens=900 超阈值（1000×80%）→ 第 4 轮循环开始时压缩。
+    """
+    # 放宽最小消息数门槛（默认 10 条是为真实长任务设计，单测聚焦压缩触发本身）
+    monkeypatch.setattr(agent_engine, "COMPRESS_MIN_MESSAGES", 2)
+    responses = [
+        make_response(content="思考1", tool_calls=[tool_call("c1", "calculator", {"expr": "1+1"})]),
+        make_response(content="思考2", tool_calls=[tool_call("c2", "calculator", {"expr": "2+2"})]),
+        make_response(content="思考3", tool_calls=[tool_call("c3", "calculator", {"expr": "3+3"})],
+                      prompt_tokens=900),
+        {  # 压缩摘要调用
+            "content": "摘要内容", "tool_calls": None,
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            "finish_reason": "stop", "raw": None,
+        },
+        make_response(content="42", prompt_tokens=100),
+    ]
+    mock = mock_chat(responses)
+    result = run_case(FakeQuestion(), CompressModel(context_length=1000),
+                      {"max_steps": 6}, step_logger=None)
+    assert result.final_answer == "42"
+    # 压缩留痕进入步骤
+    assert any(s["type"] == "system" and "上下文自动压缩" in (s["content"] or "")
+               for s in result.steps)
+    # 压缩调用发生在第 4 次请求（3 轮工具 + 1 次摘要），第 5 次请求携带压缩说明续跑
+    assert len(mock.calls) == 5
+    assert "压缩成简洁摘要" in mock.calls[3]["messages"][1]["content"]
+    assert "上下文自动压缩" in mock.calls[4]["messages"][1]["content"]
+    # 压缩调用自身 token 计入用例统计（r1/r2/r3/摘要/r5 依次累加）
+    assert result.usage["prompt_tokens"] == 10 + 10 + 900 + 10 + 100
+    assert result.usage["completion_tokens"] == 5 * 5

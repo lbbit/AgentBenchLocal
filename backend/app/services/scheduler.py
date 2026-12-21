@@ -5,8 +5,8 @@
 - 三级并发闸门（等价于信号量，采用动态计数实现以支持设置热更新）：
   全局（settings.max_global_concurrency）× 每模型（model.concurrency）×
   每任务（task.concurrency）；
-- 执行单元（线程池）：条件抢占置 running → agent_engine.run_case → 批量写
-  step_logs → 更新 case → checker 客观判分 → 更新任务进度；
+- 执行单元（线程池）：条件抢占置 running → agent_engine.run_case → 步骤即时
+  写 step_logs（前端实时可见）→ 更新 case → checker 客观判分 → 更新任务进度；
 - 重试：异常时 attempt < max_retries 重置 pending（内存记 3s 延迟），否则
   failed/timeout + error；
 - 暂停/恢复/取消：pause 停止派新（运行中跑完）；cancel 将 pending 置
@@ -72,6 +72,49 @@ def recount_task_progress(db, task: EvalTask) -> None:
     counts = dict(rows)
     task.done_cases = sum(counts.get(status, 0) for status in CASE_DONE_STATUSES)
     task.failed_cases = counts.get("failed", 0) + counts.get("timeout", 0)
+
+
+class StepWriter:
+    """步骤即时落库器：每产生一步立即写 step_logs（前端实时可见执行链路）。
+
+    旧方案为「内存缓冲 + 用例结束批量写」，执行中前端看不到任何步骤；
+    改为即时写后，用例运行中即可轮询 /api/cases/{id}/steps 看到思考/工具/
+    观察全过程。step_index 跨重试连续递增（与原 _write_steps 语义一致）。
+    单条写入失败只告警不中断用例（留痕失败不影响执行）。
+    """
+
+    def __init__(self, db, case_id: int):
+        self._db = db
+        self._case_id = case_id
+        self._lock = threading.Lock()
+        base = db.query(func.max(StepLog.step_index)).filter(
+            StepLog.case_run_id == case_id).scalar()
+        self._next = (base + 1) if base is not None else 0
+
+    def add(self, step: dict) -> None:
+        """写入单条步骤（step_logger 回调入口）。"""
+        with self._lock:
+            row = StepLog(
+                case_run_id=self._case_id,
+                step_index=self._next,
+                type=step.get("type") or "system",
+                content=_clip_text(step.get("content")),
+                tool_name=step.get("tool_name"),
+                arguments=_json_text(step.get("arguments")),
+                result=_clip_text(step.get("result")),
+                duration_ms=step.get("duration_ms"),
+                tokens=step.get("tokens"),
+            )
+            self._next += 1
+            try:
+                self._db.add(row)
+                self._db.commit()
+            except Exception:  # noqa: BLE001 留痕失败不影响用例执行
+                logger.warning("步骤即时落库失败 case=%s: %s", self._case_id, step.get("type"))
+                try:
+                    self._db.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 class Scheduler:
@@ -313,7 +356,8 @@ class Scheduler:
             self._finish_case(db, case, status="failed", error="题目或模型配置不存在", steps=[])
             return
         agent_config = parse_json_field(task.agent_config, {}) if task is not None else {}
-        step_buffer: List[dict] = []
+        # 步骤即时落库：执行中前端即可轮询看到思考/工具/观察全过程
+        writer = StepWriter(db, case_id)
         started = time.monotonic()
         try:
             if (getattr(question, "category", "") or "") == "web_agent":
@@ -323,7 +367,7 @@ class Scheduler:
                 result = web_agent_engine.run_web_case(
                     question, model, agent_config,
                     case_run_id=case.id,
-                    step_logger=step_buffer.append,
+                    step_logger=writer.add,
                     cancel_check=lambda: self._is_cancel_requested(case_id),
                 )
             elif (getattr(question, "category", "") or "") == "web_dev":
@@ -333,25 +377,25 @@ class Scheduler:
                 result = webdev_engine.run_webdev_case(
                     question, model, agent_config,
                     case_run_id=case.id,
-                    step_logger=step_buffer.append,
+                    step_logger=writer.add,
                     cancel_check=lambda: self._is_cancel_requested(case_id),
                 )
             else:
                 result = agent_engine.run_case(
                     question, model, agent_config,
-                    step_logger=step_buffer.append,
+                    step_logger=writer.add,
                     cancel_check=lambda: self._is_cancel_requested(case_id),
                 )
         except agent_engine.CaseCancelled as exc:
-            self._on_case_cancelled(db, case, exc, step_buffer, started)
+            self._on_case_cancelled(db, case, exc, writer, started)
             return
         except (TimeoutError, agent_engine.EngineError) as exc:
-            self._on_case_failure(db, case, task, exc, step_buffer, started)
+            self._on_case_failure(db, case, task, exc, writer, started)
             return
         except Exception as exc:  # noqa: BLE001 未知异常同样走重试/失败路径
-            self._on_case_failure(db, case, task, exc, step_buffer, started)
+            self._on_case_failure(db, case, task, exc, writer, started)
             return
-        self._on_case_success(db, case, question, result, step_buffer, started)
+        self._on_case_success(db, case, question, result, writer, started)
 
     def _claim_case(self, db, case_id: int) -> bool:
         """条件抢占：仅当用例仍为 pending 时置 running（防与取消竞态）。"""
@@ -370,15 +414,14 @@ class Scheduler:
         with self._lock:
             return case_id in self._cancel_requested
 
-    def _on_case_success(self, db, case: CaseRun, question, result, step_buffer, started):
-        """成功收尾：判分 → 批量写步骤 → 更新用例 → 更新任务进度。"""
+    def _on_case_success(self, db, case: CaseRun, question, result, writer, started):
+        """成功收尾：判分 → 更新用例 → 更新任务进度（步骤已即时落库）。"""
         duration_ms = int((time.monotonic() - started) * 1000)
         grade = self._grade_safely(question, result.final_answer, case_id=case.id)
-        step_buffer.append({
+        writer.add({
             "type": "system",
             "content": f"客观判分: is_correct={grade['is_correct']}；{grade['detail']}",
         })
-        self._write_steps(db, case.id, step_buffer)
         case.status = "success"
         case.final_answer = result.final_answer
         case.duration_ms = duration_ms
@@ -393,11 +436,11 @@ class Scheduler:
         db.commit()
         self._update_task_progress(db, case.task_id)
 
-    def _on_case_failure(self, db, case: CaseRun, task, exc: Exception, step_buffer, started):
+    def _on_case_failure(self, db, case: CaseRun, task, exc: Exception, writer, started):
         """失败收尾：可重试则重置 pending（延迟 3s），否则置 failed/timeout。"""
         duration_ms = int((time.monotonic() - started) * 1000)
         error_class = self._classify_error(exc)
-        step_buffer.append({"type": "error", "content": f"用例执行失败: {exc}", "duration_ms": duration_ms})
+        writer.add({"type": "error", "content": f"用例执行失败: {exc}", "duration_ms": duration_ms})
         max_retries = int(task.max_retries or 0) if task is not None else 0
         if case.attempt < max_retries:
             case.attempt += 1
@@ -405,29 +448,27 @@ class Scheduler:
             case.error = f"[第{case.attempt}次尝试失败] {exc}"
             case.error_class = error_class
             case.finished_at = None
-            self._write_steps(db, case.id, step_buffer)
             db.commit()
             with self._lock:
                 self._retry_not_before[case.id] = time.monotonic() + RETRY_DELAY_SECONDS
             logger.warning("用例失败将重试(%d/%d): case=%s, %s", case.attempt, max_retries, case.id, exc)
             return
         status = "timeout" if isinstance(exc, TimeoutError) else "failed"
-        self._finish_case(db, case, status=status, error=str(exc), steps=step_buffer,
+        self._finish_case(db, case, status=status, error=str(exc), steps=[],
                           duration_ms=duration_ms, error_class=error_class)
 
-    def _on_case_cancelled(self, db, case: CaseRun, exc: Exception, step_buffer, started):
+    def _on_case_cancelled(self, db, case: CaseRun, exc: Exception, writer, started):
         """取消收尾：用户取消 → cancelled；服务关闭中断 → 重置 pending（断点续跑）。"""
         if self._shutting_down:
             db.query(CaseRun).filter(CaseRun.id == case.id, CaseRun.status == "running").update(
                 {"status": "pending", "started_at": None}
             )
-            self._write_steps(db, case.id, step_buffer)
             db.commit()
             logger.info("服务关闭中断用例，已重置 pending: case=%s", case.id)
             return
         duration_ms = int((time.monotonic() - started) * 1000)
-        step_buffer.append({"type": "error", "content": f"用例被取消: {exc}", "duration_ms": duration_ms})
-        self._finish_case(db, case, status="cancelled", error=str(exc), steps=step_buffer,
+        writer.add({"type": "error", "content": f"用例被取消: {exc}", "duration_ms": duration_ms})
+        self._finish_case(db, case, status="cancelled", error=str(exc), steps=[],
                           duration_ms=duration_ms, error_class="system")
 
     def _finish_case(self, db, case: CaseRun, status, error, steps, duration_ms=None,

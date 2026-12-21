@@ -72,3 +72,47 @@ def test_migration_keeps_legacy_rows(legacy_engine):
     with legacy_engine.connect() as conn:
         row = conn.execute(text("SELECT dataset, content, tags FROM questions")).fetchone()
     assert row[0] == "custom" and row[1] == "旧题" and row[2] is None
+
+
+def test_migration_adds_model_context_columns(tmp_path):
+    """旧库 model_configs 无 context_length/max_output_tokens：补列且旧数据为 NULL。"""
+    engine = create_engine(f"sqlite:///{(tmp_path / 'legacy_models.db').as_posix()}")
+    with engine.begin() as conn:
+        # 索引迁移依赖的表也一并建出（模拟完整旧库）
+        conn.execute(text(
+            "CREATE TABLE case_runs ("
+            " id INTEGER PRIMARY KEY, task_id INTEGER, question_id INTEGER,"
+            " model_config_id INTEGER, status TEXT)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE scores ("
+            " id INTEGER PRIMARY KEY, case_run_id INTEGER, task_id INTEGER,"
+            " model_config_id INTEGER, final_score REAL)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE step_logs ("
+            " id INTEGER PRIMARY KEY, case_run_id INTEGER, step_index INTEGER, type TEXT)"
+        ))
+        conn.execute(text(
+            "CREATE TABLE model_configs ("
+            " id INTEGER PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL,"
+            " api_key TEXT, model_id TEXT NOT NULL, enabled INTEGER, concurrency INTEGER,"
+            " timeout INTEGER, temperature REAL, max_tokens INTEGER, extra TEXT,"
+            " status TEXT, last_test_at DATETIME, created_at DATETIME)"
+        ))
+        conn.execute(text(
+            "INSERT INTO model_configs (name, base_url, model_id, max_tokens)"
+            " VALUES ('旧模型', 'http://x/v1', 'old-model', 2048)"
+        ))
+    _ensure_schema_upgrades(engine)
+    columns = {col["name"] for col in inspect(engine).get_columns("model_configs")}
+    assert "context_length" in columns
+    assert "max_output_tokens" in columns
+    with engine.connect() as conn:
+        row = conn.execute(text(
+            "SELECT name, context_length, max_output_tokens FROM model_configs"
+        )).fetchone()
+    assert row[0] == "旧模型" and row[1] is None and row[2] is None
+    # 幂等：重复执行不报错
+    _ensure_schema_upgrades(engine)
+    engine.dispose()

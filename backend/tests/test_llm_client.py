@@ -68,7 +68,7 @@ def _ok_response(content="pong"):
 class _ModelCfg:
     """duck typing 模型配置（与 api/models._TransientModelConfig 同构）。"""
 
-    def __init__(self, timeout=30, max_tokens=512):
+    def __init__(self, timeout=30, max_tokens=512, context_length=None):
         self.name = "测试模型"
         self.base_url = "http://test/v1"
         self.api_key = "sk-test"
@@ -76,6 +76,7 @@ class _ModelCfg:
         self.timeout = timeout
         self.temperature = 0.7
         self.max_tokens = max_tokens
+        self.context_length = context_length
 
 
 class _FakeCompletions:
@@ -493,6 +494,75 @@ def test_chat_max_attempts_uses_full_budget_per_attempt(monkeypatch, no_sleep):
     assert completions.calls == 1
     # 单次尝试拿到全部 600s 预算，而不是 plan_attempts 拆分的 199s
     assert completions.timeouts[0] == pytest.approx(600.0)
+
+
+# ---------------------------------------------------------------------
+# 上下文窗口感知降档 + 流式增量回调（on_delta）
+# ---------------------------------------------------------------------
+
+
+def test_shrink_caps_derived_from_context_length():
+    """配置 context_length 时按窗口比例推导降档档位（1/2、1/4、1/8 + 2048，从大到小）。"""
+    caps = llm_client._shrink_caps_for(262144)
+    assert caps == (131072, 65536, 32768, 2048)
+    # 未配置时回退固定档位
+    assert llm_client._shrink_caps_for(None) == llm_client._CONTEXT_SHRINK_CAPS
+
+
+def test_chat_context_shrink_uses_configured_context_length(monkeypatch, no_sleep):
+    """模型配置 context_length=262144：400 超长时降到窗口一半（131072）重试。"""
+    holder = _install_fake_client(monkeypatch, [_context_length_error(), _ok_response()])
+    cfg = _ModelCfg(max_tokens=256000, context_length=262144)
+    chat(cfg, [{"role": "user", "content": "写"}])
+    calls = holder["client"].chat_completions().kwargs_list
+    assert calls[1]["max_tokens"] == 131072
+
+
+def _reasoning_chunk(reasoning=None, content=None, finish_reason=None):
+    """构造带 reasoning_content（思考过程增量）的流式 chunk。"""
+    return SimpleNamespace(
+        choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=content, tool_calls=None,
+                                  reasoning_content=reasoning),
+            finish_reason=finish_reason,
+        )],
+        usage=None,
+    )
+
+
+def test_chat_stream_on_delta_receives_reasoning_and_content(monkeypatch, no_sleep):
+    """on_delta 回调：思考增量（kind=reasoning）与正文增量（kind=content）逐块送达。"""
+    chunks = [
+        _reasoning_chunk(reasoning="先想想要做什么"),
+        _reasoning_chunk(reasoning="，然后写代码"),
+        _reasoning_chunk(content="<!DOCTYPE"),
+        _reasoning_chunk(content=" html>"),
+        _chunk(finish_reason="stop"),
+    ]
+    _install_fake_client(monkeypatch, [chunks])
+    deltas = []
+    result = chat(_ModelCfg(), [{"role": "user", "content": "写"}], stream=True,
+                  on_delta=lambda text, kind: deltas.append((kind, text)))
+    assert result["content"] == "<!DOCTYPE html>"
+    assert deltas == [
+        ("reasoning", "先想想要做什么"),
+        ("reasoning", "，然后写代码"),
+        ("content", "<!DOCTYPE"),
+        ("content", " html>"),
+    ]
+
+
+def test_chat_stream_on_delta_error_does_not_break_stream(monkeypatch, no_sleep):
+    """on_delta 回调抛异常：只告警不中断流式消费，结果完整。"""
+    chunks = [_reasoning_chunk(content="部分"), _reasoning_chunk(content="完整")]
+    _install_fake_client(monkeypatch, [chunks])
+
+    def _bad_callback(text, kind):
+        raise RuntimeError("回调炸了")
+
+    result = chat(_ModelCfg(), [{"role": "user", "content": "写"}], stream=True,
+                  on_delta=_bad_callback)
+    assert result["content"] == "部分完整"
 
 
 # ---------------------------------------------------------------------

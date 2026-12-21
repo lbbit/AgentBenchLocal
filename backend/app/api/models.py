@@ -9,6 +9,8 @@ from datetime import datetime
 from typing import Optional
 
 from fastapi import APIRouter, Depends
+from openai import OpenAI
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -24,6 +26,7 @@ logger = logging.getLogger("agentbench.api.models")
 _MODEL_SIMPLE_FIELDS = (
     "name", "base_url", "api_key", "model_id",
     "concurrency", "timeout", "temperature", "max_tokens",
+    "context_length", "max_output_tokens",
 )
 
 
@@ -49,6 +52,8 @@ class _TransientModelConfig:
         self.timeout = payload.timeout
         self.temperature = payload.temperature
         self.max_tokens = payload.max_tokens
+        self.context_length = payload.context_length
+        self.max_output_tokens = payload.max_output_tokens
 
 
 @router.get("")
@@ -77,6 +82,101 @@ def test_unsaved_model(payload: ModelConfigCreate):
     """未保存配置直接测试（body 同 POST /api/models），不落库。"""
     result = llm_client.test_connectivity(_TransientModelConfig(payload))
     return ok(result)
+
+
+class RemoteModelListRequest(BaseModel):
+    """POST /api/models/remote-list 请求体：按网关地址拉取可用模型。"""
+
+    base_url: str = Field(min_length=1)
+    api_key: Optional[str] = None
+
+
+@router.post("/remote-list")
+def list_remote_models(payload: RemoteModelListRequest):
+    """拉取 OpenAI 兼容网关的可用模型列表（GET {base_url}/models）。
+
+    供新增模型时「自动列举服务器支持的模型」直接选择，避免手填 model_id 出错。
+    """
+    try:
+        client = OpenAI(
+            base_url=payload.base_url.strip(),
+            api_key=payload.api_key or "EMPTY",
+            timeout=15,
+            max_retries=0,
+        )
+        items = [m.id for m in client.models.list() if getattr(m, "id", None)]
+    except Exception as exc:  # noqa: BLE001 统一转为可读失败
+        logger.warning("拉取模型列表失败 base_url=%s: %s", payload.base_url, exc)
+        return fail(f"获取模型列表失败: {exc}")
+    return ok({"items": sorted(items)})
+
+
+class ModelBatchCreate(BaseModel):
+    """POST /api/models/batch 请求体：一个供应商批量创建多个模型配置。"""
+
+    base_url: str = Field(min_length=1)
+    api_key: Optional[str] = None
+    model_ids: list[str] = Field(min_length=1, max_length=50)
+    enabled: bool = True
+    concurrency: int = Field(default=2, ge=1, le=64)
+    timeout: int = Field(default=180, ge=1, le=3600)
+    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=8192, ge=1, le=1_000_000)
+    context_length: Optional[int] = Field(default=None, ge=1, le=100_000_000)
+    max_output_tokens: Optional[int] = Field(default=None, ge=1, le=1_000_000)
+
+
+@router.post("/batch")
+def batch_create_models(payload: ModelBatchCreate, db: Session = Depends(get_db)):
+    """批量创建模型配置（同一供应商多个模型）。
+
+    显示名默认取 model_id；重名/重复 model_id 跳过并计入 skipped，
+    不中断其余创建。返回 {created: [...], skipped: [...]}。
+    """
+    created: list = []
+    skipped: list = []
+    seen_names: set = set()
+    for model_id in payload.model_ids:
+        model_id = (model_id or "").strip()
+        if not model_id:
+            continue
+        name = model_id
+        if name in seen_names or db.query(ModelConfig.id).filter(ModelConfig.name == name).first() is not None:
+            skipped.append({"model_id": model_id, "name": name, "reason": "名称已存在"})
+            continue
+        seen_names.add(name)
+        dup_model = (
+            db.query(ModelConfig)
+            .filter(ModelConfig.base_url == payload.base_url, ModelConfig.model_id == model_id)
+            .first()
+        )
+        if dup_model is not None:
+            skipped.append({"model_id": model_id, "name": name, "reason": "该地址下已存在相同模型"})
+            continue
+        model = ModelConfig(status="unknown")
+        _apply_model_fields(model, {
+            "name": name,
+            "base_url": payload.base_url,
+            "api_key": payload.api_key,
+            "model_id": model_id,
+            "enabled": payload.enabled,
+            "concurrency": payload.concurrency,
+            "timeout": payload.timeout,
+            "temperature": payload.temperature,
+            "max_tokens": payload.max_tokens,
+            "context_length": payload.context_length,
+            "max_output_tokens": payload.max_output_tokens,
+        })
+        db.add(model)
+        created.append(model)
+    if created:
+        db.commit()
+        for model in created:
+            db.refresh(model)
+    return ok({
+        "created": [model_config_to_dict(m) for m in created],
+        "skipped": skipped,
+    })
 
 
 @router.post("/{model_id}/test")

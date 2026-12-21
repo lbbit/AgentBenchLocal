@@ -5,11 +5,22 @@
  * 请求体中整个 api_key 字段不出现，后端保留原密钥；填入新值则覆盖。
  * 表单底部「保存前测试」以未保存配置调用 POST /api/models/test。
  */
-import { CircleCheck, CircleX, Loader2, PlugZap } from "lucide-react"
+import { CircleCheck, CircleX, ListChecks, Loader2, PlugZap, RefreshCw } from "lucide-react"
 import { useEffect, useState } from "react"
 
-import { createModel, testModelUnsaved, updateModel } from "@/api/endpoints"
-import type { ModelConfig, ModelTestResult, ModelUpsertPayload } from "@/api/types"
+import {
+  batchCreateModels,
+  createModel,
+  listRemoteModels,
+  testModelUnsaved,
+  updateModel,
+} from "@/api/endpoints"
+import type {
+  ModelConfig,
+  ModelBatchPayload,
+  ModelTestResult,
+  ModelUpsertPayload,
+} from "@/api/types"
 import { truncateText } from "@/components/shared/format"
 import { Button } from "@/components/ui/button"
 import {
@@ -41,6 +52,8 @@ interface FormErrors {
   concurrency?: string
   timeout?: string
   maxTokens?: string
+  contextLength?: string
+  maxOutputTokens?: string
 }
 
 /** 数字字段校验：非空整数且落在 [min, max] */
@@ -79,11 +92,19 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
   const [timeoutSeconds, setTimeoutSeconds] = useState("180")
   const [temperature, setTemperature] = useState(0.7)
   const [maxTokens, setMaxTokens] = useState("8192")
+  const [contextLength, setContextLength] = useState("")
+  const [maxOutputTokens, setMaxOutputTokens] = useState("")
   const [enabled, setEnabled] = useState(true)
   const [errors, setErrors] = useState<FormErrors>({})
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [testResult, setTestResult] = useState<ModelTestResult | null>(null)
+  // 远端模型列表（「自动列举服务器支持的模型」）：null = 未获取
+  const [remoteModels, setRemoteModels] = useState<string[] | null>(null)
+  const [remoteLoading, setRemoteLoading] = useState(false)
+  const [remoteError, setRemoteError] = useState<string | null>(null)
+  const [selectedRemote, setSelectedRemote] = useState<Set<string>>(new Set())
+  const [batchAdding, setBatchAdding] = useState(false)
 
   // 每次打开时按「新增默认值 / 编辑回填」重置表单
   useEffect(() => {
@@ -99,9 +120,14 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
     setTimeoutSeconds(String(model?.timeout ?? 180))
     setTemperature(model?.temperature ?? 0.7)
     setMaxTokens(String(model?.max_tokens ?? 8192))
+    setContextLength(model?.context_length ? String(model.context_length) : "")
+    setMaxOutputTokens(model?.max_output_tokens ? String(model.max_output_tokens) : "")
     setEnabled(model === null ? true : Boolean(model.enabled))
     setErrors({})
     setTestResult(null)
+    setRemoteModels(null)
+    setRemoteError(null)
+    setSelectedRemote(new Set())
   }, [open, model])
 
   /** 校验全部字段，返回错误集合（空对象 = 通过） */
@@ -127,6 +153,13 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
     if (!isValidInt(maxTokens, 1, 1_000_000)) {
       next.maxTokens = "需为 1-1000000 的整数"
     }
+    // 可选字段：留空 = 自动；填了必须是合法整数
+    if (contextLength.trim() !== "" && !isValidInt(contextLength, 1024, 100_000_000)) {
+      next.contextLength = "留空为自动；填写需为 1024-100000000 的整数"
+    }
+    if (maxOutputTokens.trim() !== "" && !isValidInt(maxOutputTokens, 1, 1_000_000)) {
+      next.maxOutputTokens = "留空为自动；填写需为 1-1000000 的整数"
+    }
     return next
   }
 
@@ -140,6 +173,29 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
       timeout: Number(timeoutSeconds),
       temperature,
       max_tokens: Number(maxTokens),
+      // 可选字段：留空传 null（后端语义 = 自动）
+      context_length: contextLength.trim() === "" ? null : Number(contextLength),
+      max_output_tokens: maxOutputTokens.trim() === "" ? null : Number(maxOutputTokens),
+      enabled,
+    }
+    const key = apiKey.trim()
+    if (key) {
+      payload.api_key = key
+    }
+    return payload
+  }
+
+  /** 批量创建请求体：复用当前表单的公共配置 */
+  const buildBatchPayload = (modelIds: string[]): ModelBatchPayload => {
+    const payload: ModelBatchPayload = {
+      base_url: baseUrl.trim(),
+      model_ids: modelIds,
+      concurrency: Number(concurrency),
+      timeout: Number(timeoutSeconds),
+      temperature,
+      max_tokens: Number(maxTokens),
+      context_length: contextLength.trim() === "" ? null : Number(contextLength),
+      max_output_tokens: maxOutputTokens.trim() === "" ? null : Number(maxOutputTokens),
       enabled,
     }
     const key = apiKey.trim()
@@ -200,6 +256,68 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
     }
   }
 
+  /** 拉取网关可用模型列表（GET {base_url}/models） */
+  const handleFetchRemoteModels = async () => {
+    if (!isValidHttpUrl(baseUrl.trim())) {
+      setErrors(prev => ({ ...prev, baseUrl: "需为 http(s):// 开头的合法 URL" }))
+      return
+    }
+    setRemoteLoading(true)
+    setRemoteError(null)
+    try {
+      const result = await listRemoteModels({ base_url: baseUrl.trim(), api_key: apiKey.trim() || undefined })
+      setRemoteModels(result.items)
+      setSelectedRemote(new Set())
+      if (result.items.length === 0) {
+        setRemoteError("服务未返回任何模型（请检查 base_url 是否以 /v1 结尾）")
+      }
+    } catch (err) {
+      setRemoteModels(null)
+      setRemoteError(err instanceof Error ? err.message : "获取模型列表失败")
+    } finally {
+      setRemoteLoading(false)
+    }
+  }
+
+  /** 勾选/取消勾选一个远端模型 */
+  const toggleRemoteModel = (id: string) => {
+    setSelectedRemote(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) {
+        next.delete(id)
+      } else {
+        next.add(id)
+      }
+      return next
+    })
+  }
+
+  /** 批量添加勾选的模型（同一供应商多个模型一次创建） */
+  const handleBatchAdd = async () => {
+    const ids = [...selectedRemote]
+    if (ids.length === 0) {
+      return
+    }
+    setBatchAdding(true)
+    try {
+      const result = await batchCreateModels(buildBatchPayload(ids))
+      const createdCount = result.created.length
+      const skippedCount = result.skipped.length
+      toast({
+        title: `已添加 ${createdCount} 个模型`,
+        description: skippedCount > 0
+          ? `跳过 ${skippedCount} 个（${result.skipped.map(s => `${s.model_id}: ${s.reason}`).join("；")}）`
+          : undefined,
+      })
+      onOpenChange(false)
+      onSaved()
+    } catch {
+      // 失败已由 client.ts 统一 toast，保持对话框打开
+    } finally {
+      setBatchAdding(false)
+    }
+  }
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-h-[85vh] max-w-lg overflow-y-auto">
@@ -254,7 +372,24 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
             </p>
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="model-id">模型标识 model_id *</Label>
+            <div className="flex items-center justify-between">
+              <Label htmlFor="model-id">模型标识 model_id *</Label>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-6 gap-1 px-2 text-xs"
+                onClick={() => void handleFetchRemoteModels()}
+                disabled={remoteLoading || saving}
+              >
+                {remoteLoading ? (
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                )}
+                获取模型列表
+              </Button>
+            </div>
             <Input
               id="model-id"
               value={modelId}
@@ -262,10 +397,56 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
                 setModelId(event.target.value)
                 clearFieldError("modelId")
               }}
-              placeholder="如 ai1-qwen3.8-flash"
+              placeholder="如 ai1-qwen3.8-flash，或点右上角从服务获取"
               className="font-mono"
             />
             <FieldError message={errors.modelId} />
+            {/* 远端模型列表：点名称单选回填；勾选后可批量添加（仅新增模式） */}
+            {remoteModels !== null && remoteModels.length > 0 && (
+              <div className="max-h-44 space-y-1 overflow-y-auto rounded-md border p-2">
+                {remoteModels.map(id => (
+                  <div key={id} className="flex items-center gap-2 text-xs">
+                    {!model && (
+                      <input
+                        type="checkbox"
+                        className="accent-primary"
+                        checked={selectedRemote.has(id)}
+                        onChange={() => toggleRemoteModel(id)}
+                        aria-label={`选择 ${id}`}
+                      />
+                    )}
+                    <button
+                      type="button"
+                      className="min-w-0 flex-1 truncate rounded px-1 py-0.5 text-left font-mono hover:bg-muted"
+                      onClick={() => {
+                        setModelId(id)
+                        clearFieldError("modelId")
+                      }}
+                      title={`点击填入 ${id}`}
+                    >
+                      {id}
+                    </button>
+                  </div>
+                ))}
+                {!model && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="mt-1 h-7 w-full gap-1 text-xs"
+                    onClick={() => void handleBatchAdd()}
+                    disabled={selectedRemote.size === 0 || batchAdding}
+                  >
+                    {batchAdding ? (
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <ListChecks className="h-3 w-3" aria-hidden="true" />
+                    )}
+                    批量添加所选（{selectedRemote.size}）
+                  </Button>
+                )}
+              </div>
+            )}
+            {remoteError && <p className="text-xs text-destructive">{remoteError}</p>}
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5">
@@ -341,6 +522,48 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
               单次回复最大 token 数。思考型模型（GLM / Qwen 思考版）的思考 token 也计入此配额，建议 ≥8192；
               网页开发由引擎自动放宽，无需为此配大。
             </p>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <Label htmlFor="model-context-length">最大上下文 context_length</Label>
+              <Input
+                id="model-context-length"
+                type="number"
+                min={1024}
+                max={100000000}
+                value={contextLength}
+                onChange={event => {
+                  setContextLength(event.target.value)
+                  clearFieldError("contextLength")
+                }}
+                placeholder="留空 = 自动"
+              />
+              <FieldError message={errors.contextLength} />
+              <p className="text-xs text-muted-foreground">
+                模型上下文窗口（token），如 GLM 262144、GPT-4o 128000。用于 Agent
+                长任务上下文自动压缩（超 80% 触发）与超长自动降档；留空按 131072 处理。
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="model-max-output">最大输出 max_output_tokens</Label>
+              <Input
+                id="model-max-output"
+                type="number"
+                min={1}
+                max={1000000}
+                value={maxOutputTokens}
+                onChange={event => {
+                  setMaxOutputTokens(event.target.value)
+                  clearFieldError("maxOutputTokens")
+                }}
+                placeholder="留空 = 自动"
+              />
+              <FieldError message={errors.maxOutputTokens} />
+              <p className="text-xs text-muted-foreground">
+                单次回复最大输出 token。留空时网页开发自动用 200000、普通对话用 max_tokens；
+                思考型模型建议 ≥65536（思考 token 计入输出配额）。
+              </p>
+            </div>
           </div>
           <div className="flex items-center justify-between rounded-md border p-3">
             <div className="space-y-0.5">

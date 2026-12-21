@@ -168,6 +168,10 @@ export interface ModelConfig {
   timeout: number
   temperature: number
   max_tokens: number
+  /** 模型上下文窗口（token）；null = 未配置（自动兜底） */
+  context_length?: number | null
+  /** 单次回复最大输出 token；null = 自动 */
+  max_output_tokens?: number | null
   /** 其他推理参数（JSON） */
   extra?: Record<string, unknown> | null
   status: ModelStatus
@@ -185,8 +189,45 @@ export interface ModelUpsertPayload {
   timeout?: number
   temperature?: number
   max_tokens?: number
+  context_length?: number | null
+  max_output_tokens?: number | null
   enabled?: boolean
   extra?: Record<string, unknown>
+}
+
+/** POST /api/models/remote-list 请求/响应：拉取网关可用模型列表 */
+export interface RemoteModelListPayload {
+  base_url: string
+  api_key?: string
+}
+export interface RemoteModelListResult {
+  items: string[]
+}
+
+/** POST /api/models/batch 请求/响应：一个供应商批量创建多个模型 */
+export interface ModelBatchPayload {
+  base_url: string
+  api_key?: string
+  model_ids: string[]
+  concurrency?: number
+  timeout?: number
+  temperature?: number
+  max_tokens?: number
+  context_length?: number | null
+  max_output_tokens?: number | null
+  enabled?: boolean
+}
+export interface ModelBatchResult {
+  created: ModelConfig[]
+  skipped: { model_id: string; name: string; reason: string }[]
+}
+
+/** GET /api/cases/{id}/stream 响应：用例流式输出日志（webdev 思考/输出过程） */
+export interface CaseStreamInfo {
+  case_run_id: number
+  status: string
+  exists: boolean
+  content: string
 }
 
 /** POST /api/models/{id}/test 与 POST /api/models/test 返回 */

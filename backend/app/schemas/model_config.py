@@ -37,6 +37,10 @@ class ModelConfigCreate(BaseModel):
     # 默认 8192：思考型模型的思考 token 计入该配额，2048 会截断正常回复；
     # 网页开发由引擎自动放宽（WEBDEV_MAX_COMPLETION_TOKENS），不依赖此值
     max_tokens: int = Field(default=8192, ge=1, le=1_000_000)
+    # 模型上下文窗口（token）；留空 = 未知（压缩阈值按 131072 兜底）
+    context_length: Optional[int] = Field(default=None, ge=1, le=100_000_000)
+    # 单次回复最大输出 token；留空 = 自动（网页开发 200000 / 普通对话用 max_tokens）
+    max_output_tokens: Optional[int] = Field(default=None, ge=1, le=1_000_000)
     extra: Optional[dict] = None
 
 
@@ -52,6 +56,8 @@ class ModelConfigUpdate(BaseModel):
     timeout: Optional[int] = Field(default=None, ge=1, le=3600)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(default=None, ge=1, le=1_000_000)
+    context_length: Optional[int] = Field(default=None, ge=1, le=100_000_000)
+    max_output_tokens: Optional[int] = Field(default=None, ge=1, le=1_000_000)
     extra: Optional[dict] = None
 
 
@@ -68,6 +74,8 @@ class ModelConfigOut(BaseModel):
     timeout: int
     temperature: float
     max_tokens: int
+    context_length: Optional[int] = None
+    max_output_tokens: Optional[int] = None
     extra: Optional[dict] = None
     status: Optional[str] = None
     last_test_at: Optional[str] = None
@@ -102,6 +110,8 @@ def model_config_to_dict(m: ModelConfig) -> dict:
         "timeout": m.timeout,
         "temperature": m.temperature,
         "max_tokens": m.max_tokens,
+        "context_length": m.context_length,
+        "max_output_tokens": m.max_output_tokens,
         "extra": extra,
         "status": m.status or "unknown",
         "last_test_at": iso(m.last_test_at),

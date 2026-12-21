@@ -41,6 +41,7 @@ import type {
   WebdevWorkDetail,
 } from "@/api/types"
 import { PageHeader } from "@/components/layout/PageHeader"
+import { CaseLiveLog } from "@/components/tasks/CaseLiveLog"
 import { EmptyStateCard } from "@/components/shared/display"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -283,6 +284,8 @@ function ArenaPane({
           </div>
         ) : null}
       </div>
+      {/* 成品生成前的实时执行日志：LLM 思考/输出过程（无日志自隐藏） */}
+      {running && <CaseLiveLog caseId={caseRun.id} contentClassName="max-h-32" />}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
         <span className="inline-flex items-center gap-1"><Timer className="h-3 w-3" aria-hidden="true" />{formatDuration(caseRun.duration_ms)}</span>
         <span className="inline-flex items-center gap-1"><Coins className="h-3 w-3" aria-hidden="true" />{tokens} tokens</span>

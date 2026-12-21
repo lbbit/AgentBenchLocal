@@ -58,6 +58,27 @@ def list_case_steps(case_id: int, db: Session = Depends(get_db)):
     return ok([step_to_dict(log) for log in logs])
 
 
+@router.get("/{case_id}/stream")
+def get_case_stream(case_id: int, db: Session = Depends(get_db)):
+    """用例流式输出日志（webdev 引擎的 LLM 思考/正文增量实时落盘）。
+
+    成品 HTML 生成前，前端轮询该端点即可看到模型的思考与输出过程；
+    非前端开发用例或日志尚未产生时 exists=False（前端隐藏面板）。
+    """
+    case = db.get(CaseRun, case_id)
+    if case is None:
+        return fail(f"用例不存在: {case_id}")
+    from ..services.webdev_engine import read_stream_log
+
+    text = read_stream_log(case_id)
+    return ok({
+        "case_run_id": case_id,
+        "status": case.status,
+        "exists": text is not None,
+        "content": text or "",
+    })
+
+
 @router.get("/{case_id}/diagnostics")
 def get_case_diagnostics(case_id: int, db: Session = Depends(get_db)):
     """用例诊断三分区：任务结果 / 判分依据 / 系统日志。

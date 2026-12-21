@@ -63,6 +63,32 @@ _CATEGORY_TO_EXCEPTION = {
 DEFAULT_MAX_STEPS = 12
 MAX_OBSERVATION_CHARS = 8000  # 工具观察写回消息的最大长度（保护模型上下文）
 
+# ---- 上下文自动压缩（长任务支持）----
+# 最近一次请求的实际 prompt_tokens 超过上下文窗口该比例时触发压缩
+CONTEXT_COMPRESS_THRESHOLD = 0.8
+# 压缩时保留最近的消息条数（含工具消息，保证 tool_calls/tool 配对完整）
+COMPRESS_KEEP_RECENT = 6
+# 消息数低于该值不压缩（短对话压缩得不偿失）
+COMPRESS_MIN_MESSAGES = 10
+# 模型未配置 context_length 时的兜底窗口（token）
+DEFAULT_CONTEXT_LENGTH = 131072
+# 压缩摘要的最大输出 token
+COMPRESS_SUMMARY_MAX_TOKENS = 2048
+
+COMPRESS_SYSTEM_PROMPT = (
+    "你是对话历史压缩器。把给定的 Agent 对话历史压缩成一份简洁摘要，"
+    "供该 Agent 继续完成任务时参考。"
+)
+COMPRESS_USER_TEMPLATE = """请把以下 Agent 对话历史压缩成简洁摘要（不超过 800 字），必须保留：
+1. 用户的任务目标与约束条件；
+2. 已执行的关键步骤及其结果（工具调用、重要观察、关键数据/代码）；
+3. 尚未完成的事项与建议的下一步。
+直接输出摘要正文，不要任何解释或前后缀。
+
+=== 对话历史开始 ===
+{history}
+=== 对话历史结束 ==="""
+
 SYSTEM_PROMPT_TEMPLATE = (
     "你是评测系统中的 Agent，需要自主解题并给出最终答案。\n"
     "可用工具：\n{tools}\n"
@@ -115,11 +141,17 @@ def run_case(question, model_cfg, agent_config, step_logger=None,
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
     tool_call_count = 0
     final_answer: Optional[str] = None
+    # 最近一次请求的真实 prompt_tokens（≈ 当前上下文大小，压缩阈值判断依据）
+    last_prompt_tokens = 0
 
     for _ in range(config["max_steps"]):
         _ensure_not_cancelled(cancel_check)
+        # 上下文超阈值自动压缩（长任务支持）：压缩失败自动降级为截断，不中断用例
+        maybe_compress_context(model_cfg, messages, last_prompt_tokens,
+                               steps, step_logger, usage)
         # 空工具列表传 None（OpenAI 协议不接受空 tools 数组）
         response, duration_ms = _chat_with_timing(model_cfg, messages, tools or None, steps, step_logger, usage)
+        last_prompt_tokens = int((response.get("usage") or {}).get("prompt_tokens") or 0)
         tool_calls = response.get("tool_calls") or []
         if not tool_calls:
             final_answer = (response.get("content") or "").strip()
@@ -232,6 +264,117 @@ def _raise_for_category(exc: llm_client.LLMError) -> None:
         raise TimeoutError(f"LLM 请求超时: {exc.message}") from exc
     exception_class = _CATEGORY_TO_EXCEPTION.get(exc.category, LLMAPIError)
     raise exception_class(exc.message) from exc
+
+
+# ---------------------------------------------------------------------
+# 上下文自动压缩（长任务支持）
+# ---------------------------------------------------------------------
+
+
+def _render_history(messages: List[dict], max_chars: int = 24000) -> str:
+    """消息列表 → 供摘要的文本（超长截断，保护压缩调用自身的上下文）。"""
+    lines = []
+    for message in messages:
+        role = message.get("role") or "unknown"
+        content = message.get("content")
+        text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+        tool_calls = message.get("tool_calls")
+        if tool_calls:
+            names = ", ".join(
+                (tc.get("function") or {}).get("name") or "?" for tc in tool_calls
+            )
+            text = f"{text or ''}[调用工具: {names}]"
+        lines.append(f"[{role}] {text}")
+    rendered = "\n".join(lines)
+    if len(rendered) > max_chars:
+        rendered = rendered[:max_chars] + "\n…（历史过长，已截断）"
+    return rendered
+
+
+def _adjust_cut_index(messages: List[dict], cut: int) -> int:
+    """调整压缩切分点，保证保留段内 tool 消息与其 assistant(tool_calls) 完整配对。
+
+    保留段若以 tool 消息开头，说明其对应的 assistant 调用被切进了摘要段，
+    会导致 OpenAI 协议消息序列非法（tool 前必须有配对的 tool_calls），
+    因此把切分点前移到该 assistant 消息处。
+    """
+    while cut > 1 and messages[cut].get("role") == "tool":
+        cut -= 1
+    return cut
+
+
+def maybe_compress_context(model_cfg, messages: List[dict], last_prompt_tokens: int,
+                           steps: List[dict], step_logger, usage: Dict[str, int]) -> bool:
+    """上下文超过模型窗口 80% 时自动压缩（原地替换 messages 内容）。
+
+    - 阈值判断：优先用最近一次请求的真实 prompt_tokens；无 usage 时按字符数
+      粗估（中英混合约 3 字符/token）；
+    - 压缩方式：LLM 把中段历史摘要成一段文字，替换原位置，保留 system 与
+      最近 COMPRESS_KEEP_RECENT 条消息；
+    - 摘要调用失败时降级为直接截断（丢弃中段），绝不因压缩失败中断用例；
+    - 返回是否执行了压缩（供测试断言）。
+    """
+    if len(messages) < COMPRESS_MIN_MESSAGES:
+        return False
+    context_length = int(getattr(model_cfg, "context_length", None) or DEFAULT_CONTEXT_LENGTH)
+    if last_prompt_tokens > 0:
+        estimated = last_prompt_tokens
+    else:
+        total_chars = sum(
+            len(m.get("content")) if isinstance(m.get("content"), str) else 0
+            for m in messages
+        )
+        estimated = total_chars // 3
+    if estimated < context_length * CONTEXT_COMPRESS_THRESHOLD:
+        return False
+
+    keep = COMPRESS_KEEP_RECENT
+    cut = _adjust_cut_index(messages, len(messages) - keep)
+    if cut <= 1:
+        return False
+    system_msg = messages[0]
+    middle = messages[1:cut]
+    recent = messages[cut:]
+    started = time.monotonic()
+    summary: Optional[str] = None
+    try:
+        response = llm_client.chat(
+            model_cfg,
+            [
+                {"role": "system", "content": COMPRESS_SYSTEM_PROMPT},
+                {"role": "user", "content": COMPRESS_USER_TEMPLATE.format(
+                    history=_render_history(middle))},
+            ],
+            temperature=0,
+            max_tokens=COMPRESS_SUMMARY_MAX_TOKENS,
+            timeout=120,
+        )
+        summary = (response.get("content") or "").strip()
+        resp_usage = response.get("usage") or {}
+        # 压缩调用自身的 token 计入用例统计（真实开销，诚实记账）
+        usage["prompt_tokens"] += int(resp_usage.get("prompt_tokens") or 0)
+        usage["completion_tokens"] += int(resp_usage.get("completion_tokens") or 0)
+    except Exception as exc:  # noqa: BLE001 压缩失败降级为截断，不中断用例
+        logger.warning("上下文压缩摘要失败，降级为截断: %s", exc)
+    duration_ms = int((time.monotonic() - started) * 1000)
+
+    if summary:
+        note = (
+            f"[上下文自动压缩] 之前的 {len(middle)} 条消息已压缩为以下摘要：\n{summary}\n\n"
+            "请基于以上摘要继续完成任务。"
+        )
+        detail = (f"上下文自动压缩：{len(middle)} 条消息 → 摘要 {len(summary)} 字符"
+                  f" + 保留最近 {len(recent)} 条（阈值 {int(context_length * CONTEXT_COMPRESS_THRESHOLD)} tokens）")
+    else:
+        note = (
+            f"[上下文自动压缩] 较早的 {len(middle)} 条消息已因超出上下文窗口被截断，"
+            "请基于剩余信息继续完成任务。"
+        )
+        detail = f"上下文压缩（截断降级）：丢弃 {len(middle)} 条消息，保留最近 {len(recent)} 条"
+    _record_step(steps, step_logger, type="system", content=detail, duration_ms=duration_ms)
+    # 原地替换：保持 messages 列表引用不变（工具层通过 question_context 共享该列表）
+    messages[:] = [system_msg, {"role": "user", "content": note}, *recent]
+    return True
 
 
 def _execute_tool_calls(tool_calls, question_context, messages, steps, step_logger,

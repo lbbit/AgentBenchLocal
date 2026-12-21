@@ -19,7 +19,7 @@
 import logging
 import time
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from openai import (
     APIConnectionError,
@@ -79,8 +79,28 @@ _CONTEXT_LENGTH_MARKERS = (
     "too many tokens",
 )
 
-# 上下文超长时 max_tokens 的逐级下调档位（整页 HTML ~1 万 token，32768 足够）
+# 上下文超长时 max_tokens 的逐级下调档位（模型未配置 context_length 时的兜底）
 _CONTEXT_SHRINK_CAPS = (32768, 8192, 2048)
+# 模型配置了 context_length 时按窗口比例推导降档档位（窗口的一半/四分之一/八分之一）
+_CONTEXT_SHRINK_RATIOS = (2, 4, 8)
+# 降档档位下限：低于该值的档位丢弃（过小的 max_tokens 必然截断，无重试意义）
+_CONTEXT_SHRINK_FLOOR = 1024
+
+
+def _shrink_caps_for(context_length: Optional[int]) -> tuple:
+    """按模型上下文窗口推导降档档位；未配置时用固定档位兜底。
+
+    例：context_length=262144 → (131072, 65536, 32768, 2048)；
+    档位去重后按从大到小返回（重试时优先用最大的可行档位，保住输出质量）。
+    """
+    if not context_length or context_length <= 0:
+        return _CONTEXT_SHRINK_CAPS
+    caps = {2048}
+    for ratio in _CONTEXT_SHRINK_RATIOS:
+        value = int(context_length) // ratio
+        if value >= _CONTEXT_SHRINK_FLOOR:
+            caps.add(value)
+    return tuple(sorted(caps, reverse=True))
 
 
 class LLMError(Exception):
@@ -202,17 +222,28 @@ def _normalize_response(resp: Any) -> dict:
     }
 
 
-def _consume_stream(stream: Any) -> dict:
+def _consume_stream(stream: Any, on_delta: Optional[Callable[[str, str], None]] = None) -> dict:
     """消费流式响应：逐块拼接 content / tool_calls 增量，末块聚合 usage。
 
     返回与非流式 _normalize_response 同构的 dict，调用方无感知差异。
     流式无完整原始响应对象，raw 置 None（usage/finish_reason 已提取）。
+    on_delta(text, kind)：每收到一个增量即回调（kind="reasoning" 思考过程 /
+    "content" 正文），供调用方实时展示输出过程；回调异常只告警不中断消费。
     """
     content_parts: list = []
     # index → {"id": str, "name": str, "arguments": [str, ...]}（arguments 分片拼接）
     tool_acc: dict = {}
     usage = None
     finish_reason = None
+
+    def _emit(text: str, kind: str) -> None:
+        if on_delta is None or not text:
+            return
+        try:
+            on_delta(text, kind)
+        except Exception:  # noqa: BLE001 回调失败不影响流式消费
+            logger.debug("on_delta 回调异常", exc_info=True)
+
     for chunk in stream:
         chunk_usage = getattr(chunk, "usage", None)
         if chunk_usage is not None:
@@ -226,8 +257,13 @@ def _consume_stream(stream: Any) -> dict:
         delta = getattr(choice, "delta", None)
         if delta is None:
             continue
+        # 思考型网关会把推理过程放在 delta.reasoning_content（与正文分开）
+        reasoning = getattr(delta, "reasoning_content", None)
+        if reasoning:
+            _emit(reasoning, "reasoning")
         if delta.content:
             content_parts.append(delta.content)
+            _emit(delta.content, "content")
         for tc in getattr(delta, "tool_calls", None) or []:
             slot = tool_acc.setdefault(getattr(tc, "index", 0) or 0,
                                        {"id": "", "name": "", "arguments": []})
@@ -262,18 +298,21 @@ def _consume_stream(stream: Any) -> dict:
     }
 
 
-def _shrink_for_context_length(kwargs: dict, exc: BadRequestError) -> bool:
+def _shrink_for_context_length(kwargs: dict, exc: BadRequestError,
+                               context_length: Optional[int] = None) -> bool:
     """400 上下文超长时逐级下调 max_tokens 后重试；可下调返回 True。
 
     模型配置的 max_tokens（如 256000）+ 输入 token 可能超出模型上下文窗口
     （如 GLM 262144），网关返回 400。下调 max_tokens 重试即可恢复；
     输入本身超长（max_tokens 已到底或未设置）时返回 False 走正常报错。
+    档位优先按模型配置的 context_length 推导（窗口的 1/2、1/4、1/8），
+    未配置时回退固定档位。
     """
     text = str(exc).lower()
     if not any(marker in text for marker in _CONTEXT_LENGTH_MARKERS):
         return False
     current = kwargs.get("max_tokens")
-    for cap in _CONTEXT_SHRINK_CAPS:
+    for cap in _shrink_caps_for(context_length):
         if isinstance(current, int) and current > cap:
             logger.warning("请求超出模型上下文长度，max_tokens %s → %s 后重试: %s",
                            current, cap, str(exc)[:150])
@@ -282,12 +321,16 @@ def _shrink_for_context_length(kwargs: dict, exc: BadRequestError) -> bool:
     return False
 
 
-def _create_response(client: OpenAI, kwargs: dict) -> dict:
+def _create_response(client: OpenAI, kwargs: dict,
+                     on_delta: Optional[Callable[[str, str], None]] = None,
+                     context_length: Optional[int] = None) -> dict:
     """发起单次请求并归一化：流式逐块拼接，非流式直接解析。
 
     - 流式默认携带 stream_options={"include_usage": true} 以获取 token 统计，
       个别网关不认识该参数（400）时去掉后重试；
-    - 400 上下文超长时自动下调 max_tokens 重试（见 _shrink_for_context_length）。
+    - 400 上下文超长时自动下调 max_tokens 重试（见 _shrink_for_context_length）；
+    - on_delta(content_text, kind) 流式增量回调：kind 为 "reasoning"（思考
+      过程增量）或 "content"（正文增量），仅流式且调用方传入时生效。
     """
     while True:
         try:
@@ -295,9 +338,9 @@ def _create_response(client: OpenAI, kwargs: dict) -> dict:
                 resp = client.chat.completions.create(**kwargs)
                 return _normalize_response(resp)
             stream = client.chat.completions.create(**kwargs)
-            return _consume_stream(stream)
+            return _consume_stream(stream, on_delta=on_delta)
         except BadRequestError as exc:
-            if _shrink_for_context_length(kwargs, exc):
+            if _shrink_for_context_length(kwargs, exc, context_length=context_length):
                 continue
             if kwargs.get("stream") and kwargs.get("stream_options") is not None:
                 text = str(exc).lower()
@@ -318,6 +361,7 @@ def chat(
     timeout: Optional[int] = None,
     stream: bool = False,
     max_attempts: Optional[int] = None,
+    on_delta: Optional[Callable[[str, str], None]] = None,
 ) -> dict:
     """对话补全（含 function calling），失败按分类重试。
 
@@ -328,9 +372,12 @@ def chat(
     stream=True 时走流式：token 持续流动可避免网关对"长时间无响应"
     的空闲超时（如 504），适合整页 HTML 等长文本生成；返回结构与
     非流式完全一致（content/tool_calls/usage 已聚合）。
+    on_delta(text, kind)：流式增量回调（kind="reasoning"/"content"），
+    供调用方实时展示思考与输出过程；非流式调用不生效。
     抛出 LLMError（携带 category，message 为中文可读错误）。
     """
     client = _build_client(model_cfg)
+    context_length = getattr(model_cfg, "context_length", None)
     effective_timeout = timeout if timeout is not None else getattr(model_cfg, "timeout", None)
     effective_timeout = float(effective_timeout or DEFAULT_TIMEOUT_SECONDS)
     if max_attempts is not None:
@@ -354,7 +401,8 @@ def chat(
     last_error: Optional[LLMError] = None
     for attempt in range(attempts):
         try:
-            return _create_response(client, kwargs)
+            return _create_response(client, kwargs, on_delta=on_delta,
+                                    context_length=context_length)
         except Exception as exc:  # noqa: BLE001 统一分类后决定是否重试
             category = classify_exception(exc)
             last_error = LLMError(category, humanize_error(category, _error_detail(exc)))

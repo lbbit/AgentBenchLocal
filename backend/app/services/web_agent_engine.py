@@ -197,6 +197,8 @@ def run_web_case(question, model_cfg, agent_config, case_run_id: int,
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
     tool_call_count = 0
     final_answer: Optional[str] = None
+    # 最近一次请求的真实 prompt_tokens（上下文压缩阈值判断依据，与 agent_engine 同构）
+    last_prompt_tokens = 0
     deadline = time.monotonic() + config_dict["time_budget_seconds"]
 
     # 串行化「浏览器启动+首屏探测」：启动后立即导航起始页做健康探测，
@@ -227,7 +229,11 @@ def run_web_case(question, model_cfg, agent_config, case_run_id: int,
                 obs_text = _observation_text(observation)
                 messages.append({"role": "user", "content": obs_text})
 
+                # 上下文超阈值自动压缩（页面观察文本较大，长任务必需）
+                agent_engine.maybe_compress_context(
+                    model_cfg, messages, last_prompt_tokens, steps, step_logger, usage)
                 response, duration_ms = _chat_with_timing(model_cfg, messages, steps, step_logger, usage)
+                last_prompt_tokens = int((response.get("usage") or {}).get("prompt_tokens") or 0)
                 tool_calls = response.get("tool_calls") or []
                 if not tool_calls:
                     final_answer = (response.get("content") or "").strip()

@@ -11,6 +11,7 @@ import { useEffect, useState } from "react"
 
 import { getCaseSteps, listCaseFrames } from "@/api/endpoints"
 import type { CaseRun, FrameManifestItem, StepLog } from "@/api/types"
+import { CaseLiveLog } from "@/components/tasks/CaseLiveLog"
 import { CaseLivePreview } from "@/components/tasks/CaseLivePreview"
 import {
   CaseResultSection,
@@ -52,7 +53,8 @@ export function CaseDetailDialog({
   /** 截图帧清单：null = 探测中，[] = 非 Web 任务（404），非空 = Web 任务 */
   const [frames, setFrames] = useState<FrameManifestItem[] | null>(null)
 
-  // 打开时拉取步骤日志（「执行链路」Tab 数据源）
+  // 打开时拉取步骤日志（「执行链路」Tab 数据源）；用例运行中每 2.5s 轮询刷新，
+  // 配合后端步骤即时落库，执行过程实时可见
   useEffect(() => {
     if (!open || caseId === null) {
       setSteps([])
@@ -60,26 +62,33 @@ export function CaseDetailDialog({
     }
     let cancelled = false
     setStepsLoading(true)
-    getCaseSteps(caseId)
-      .then(data => {
-        if (!cancelled) {
-          setSteps(data)
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setSteps([])
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setStepsLoading(false)
-        }
-      })
+    const load = () =>
+      getCaseSteps(caseId)
+        .then(data => {
+          if (!cancelled) {
+            setSteps(data)
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setSteps([])
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setStepsLoading(false)
+          }
+        })
+    void load()
+    const running = caseRun?.status === "running"
+    const timer = running ? window.setInterval(() => void load(), 2500) : null
     return () => {
       cancelled = true
+      if (timer !== null) {
+        window.clearInterval(timer)
+      }
     }
-  }, [open, caseId])
+  }, [open, caseId, caseRun?.status])
 
   // 探测截图帧清单：非 Web 任务 404 → 静默降级（隐藏「画面回放」Tab）
   useEffect(() => {
@@ -129,6 +138,13 @@ export function CaseDetailDialog({
               <section className="rounded-lg border p-3">
                 <p className="mb-2 text-sm font-medium">实时画面</p>
                 <CaseLivePreview caseId={caseRun.id} />
+              </section>
+            )}
+
+            {/* 实时执行日志：webdev 用例运行中展示 LLM 思考/输出过程（无日志自隐藏） */}
+            {caseRun.status === "running" && (
+              <section className="rounded-lg border p-3">
+                <CaseLiveLog caseId={caseRun.id} contentClassName="max-h-56" />
               </section>
             )}
 

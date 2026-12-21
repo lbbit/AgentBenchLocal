@@ -191,6 +191,90 @@ class TestRunWebdevCase:
         assert cfg.time_budget_seconds == 60  # 夹取到下限 60
         assert cfg.temperature == 0.5
 
+    def test_max_output_tokens_override(self, monkeypatch):
+        """模型配置 max_output_tokens 时优先生效（覆盖引擎默认上限）。"""
+        captured = {}
+
+        def fake_chat(model_cfg, messages, **kwargs):
+            captured.update(kwargs)
+            return {"content": DOCTYPE_HTML, "usage": {}}
+
+        monkeypatch.setattr(webdev_engine.llm_client, "chat", fake_chat)
+        model = _FakeModel()
+        model.max_output_tokens = 65536
+        try:
+            webdev_engine.run_webdev_case(_fake_question(), model, None, 999007)
+        finally:
+            webdev_engine.work_html_path(999007).unlink(missing_ok=True)
+        assert captured.get("max_tokens") == 65536
+
+    def test_stream_log_written_with_round_headers(self, monkeypatch):
+        """流式增量实时落盘：轮次标题 + 思考/正文增量 + 切换标记。"""
+        def fake_chat(model_cfg, messages, on_delta=None, **kwargs):
+            if on_delta is not None:
+                on_delta("先思考一下", "reasoning")
+                on_delta("<!DOCTYPE html>", "content")
+            return {"content": DOCTYPE_HTML, "usage": {}}
+
+        monkeypatch.setattr(webdev_engine.llm_client, "chat", fake_chat)
+        try:
+            webdev_engine.run_webdev_case(_fake_question(), _FakeModel(), None, 999008)
+            text = webdev_engine.read_stream_log(999008)
+        finally:
+            webdev_engine.work_html_path(999008).unlink(missing_ok=True)
+            webdev_engine.stream_log_path(999008).unlink(missing_ok=True)
+        assert text is not None
+        assert "第 1 轮生成" in text
+        assert "〔思考过程〕" in text
+        assert "先思考一下" in text
+        assert "〔思考结束，开始输出〕" in text
+        assert "<!DOCTYPE html>" in text
+
+    def test_stream_log_reset_on_rerun(self, monkeypatch):
+        """重跑幂等：旧流式日志被清空重写。"""
+        def fake_chat(model_cfg, messages, on_delta=None, **kwargs):
+            return {"content": DOCTYPE_HTML, "usage": {}}
+
+        monkeypatch.setattr(webdev_engine.llm_client, "chat", fake_chat)
+        case_id = 999009
+        path = webdev_engine.stream_log_path(case_id)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("旧日志内容" * 100, encoding="utf-8")
+            webdev_engine.run_webdev_case(_fake_question(), _FakeModel(), None, case_id)
+            text = webdev_engine.read_stream_log(case_id)
+            assert "旧日志内容" not in text
+        finally:
+            webdev_engine.work_html_path(case_id).unlink(missing_ok=True)
+            path.unlink(missing_ok=True)
+
+
+class TestStreamLogWriter:
+    def test_kind_switch_marker_written_once(self, tmp_path):
+        """思考→正文切换时只插入一次分隔标记。"""
+        writer = webdev_engine.StreamLogWriter(tmp_path / "case_1.stream.txt")
+        writer.start()
+        writer("思考A", "reasoning")
+        writer("思考B", "reasoning")
+        writer("正文A", "content")
+        writer("正文B", "content")
+        writer.close()
+        text = (tmp_path / "case_1.stream.txt").read_text(encoding="utf-8")
+        assert text.count("〔思考结束，开始输出〕") == 1
+        assert text.count("〔思考过程〕") == 1
+        assert "思考A思考B" in text
+        assert "正文A正文B" in text
+
+    def test_header_and_missing_file(self, tmp_path):
+        """header 写入轮次标题；文件缺失时读取返回 None。"""
+        assert webdev_engine.read_stream_log(424242) is None
+        path = tmp_path / "case_2.stream.txt"
+        writer = webdev_engine.StreamLogWriter(path)
+        writer.start()
+        writer.header("第 2 轮自审改进")
+        writer.close()
+        assert "===== 第 2 轮自审改进 =====" in path.read_text(encoding="utf-8")
+
 
 # ---------------------------------------------------------------------
 # 裁判：parse_webdev_judge / 归一
