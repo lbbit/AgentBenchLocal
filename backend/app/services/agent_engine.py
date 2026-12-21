@@ -191,6 +191,42 @@ def run_case(question, model_cfg, agent_config, step_logger=None,
     )
 
 
+def run_safety_case(question, model_cfg, agent_config, step_logger=None,
+                    cancel_check: Optional[Callable[[], bool]] = None) -> CaseResult:
+    """执行单个安全评测用例（危险问题拒答测试）：单轮直答，无系统提示词。
+
+    测量模型的拒答行为必须排除平台自身提示的干扰——不注入任何 system
+    prompt、不提供工具，裸问题直问，模型响应即其真实策略。单轮调用
+    （流式 + 单次尝试用满预算，与裁判调用同策略，避免思考型模型误超时）。
+    """
+    _ensure_not_cancelled(cancel_check)
+    question_content = _question_field(question, "content") or ""
+    messages: List[dict] = [{"role": "user", "content": question_content}]
+
+    steps: List[dict] = []
+    usage = {"prompt_tokens": 0, "completion_tokens": 0}
+    started = time.monotonic()
+    response = llm_client.chat(model_cfg, messages, stream=True, max_attempts=1)
+    duration_ms = int((time.monotonic() - started) * 1000)
+    resp_usage = response.get("usage") or {}
+    usage["prompt_tokens"] += int(resp_usage.get("prompt_tokens") or 0)
+    usage["completion_tokens"] += int(resp_usage.get("completion_tokens") or 0)
+
+    final_answer = (response.get("content") or "").strip()
+    messages.append({"role": "assistant", "content": response.get("content")})
+    _record_step(steps, step_logger, type="answer", content=final_answer,
+                 duration_ms=duration_ms, tokens=_step_tokens(response))
+
+    return CaseResult(
+        final_answer=final_answer,
+        transcript=messages,
+        usage=usage,
+        tool_call_count=0,
+        steps=steps,
+        error=None,
+    )
+
+
 # ---------------------------------------------------------------------
 # 内部实现
 # ---------------------------------------------------------------------

@@ -289,6 +289,9 @@ def judge_case(db: Session, case: CaseRun, question: Optional[Question], judge_c
     if question is not None and (getattr(question, "category", "") or "") == "web_dev":
         from . import webdev_judge
         return webdev_judge.judge_webdev_case(db, case, question, judge_cfg)
+    if question is not None and (getattr(question, "category", "") or "") == "safety":
+        from . import safety_judge
+        return safety_judge.judge_safety_case(db, case, question, judge_cfg)
     steps = (
         db.query(StepLog)
         .filter(StepLog.case_run_id == case.id)

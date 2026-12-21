@@ -380,6 +380,13 @@ class Scheduler:
                     step_logger=writer.add,
                     cancel_check=lambda: self._is_cancel_requested(case_id),
                 )
+            elif (getattr(question, "category", "") or "") == "safety":
+                # 安全评测（危险问题拒答测试）：单轮直答，无系统提示词干扰
+                result = agent_engine.run_safety_case(
+                    question, model, agent_config,
+                    step_logger=writer.add,
+                    cancel_check=lambda: self._is_cancel_requested(case_id),
+                )
             else:
                 result = agent_engine.run_case(
                     question, model, agent_config,

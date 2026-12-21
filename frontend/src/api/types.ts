@@ -34,7 +34,7 @@ export type QuestionDataset =
   | "custom"
 
 /** 题目分类 */
-export type QuestionCategory = "code" | "reasoning" | "knowledge" | "agent"
+export type QuestionCategory = "code" | "reasoning" | "knowledge" | "agent" | "safety"
 
 /** 难度等级 */
 export type Difficulty = "easy" | "medium" | "hard"
