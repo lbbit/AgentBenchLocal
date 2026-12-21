@@ -81,6 +81,19 @@ export function ModelCard({
           {" · "}温度 <span className="font-mono text-foreground">{model.temperature}</span>
           {" · "}max_tokens <span className="font-mono text-foreground">{model.max_tokens}</span>
         </p>
+        <p className="text-xs text-muted-foreground">
+          思考等级 <span className="font-mono text-foreground">{model.reasoning_effort || "不配置"}</span>
+          {model.context_length ? (
+            <>
+              {" · "}上下文 <span className="font-mono text-foreground">{model.context_length}</span>
+            </>
+          ) : null}
+          {model.max_output_tokens ? (
+            <>
+              {" · "}最大输出 <span className="font-mono text-foreground">{model.max_output_tokens}</span>
+            </>
+          ) : null}
+        </p>
         <div className="flex items-center justify-between text-xs text-muted-foreground">
           <span>最后测试：{model.last_test_at ? formatTime(model.last_test_at) : "从未测试"}</span>
           <label className="flex items-center gap-2">

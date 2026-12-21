@@ -612,3 +612,48 @@ def test_chat_real_client_timeout_budget_ends_quickly():
         stop.set()
         server.close()
         worker.join(timeout=2)
+
+
+# ---------------------------------------------------------------------
+# reasoning_effort????????None = ??????????
+# ---------------------------------------------------------------------
+
+def test_reasoning_effort_not_sent_by_default(monkeypatch, no_sleep):
+    holder = _install_fake_client(monkeypatch, [_ok_response()])
+    cfg = _ModelCfg(timeout=30)
+    chat(cfg, [{"role": "user", "content": "hi"}])
+    kwargs = holder["client"].completions.kwargs_list[0]
+    assert "reasoning_effort" not in kwargs
+
+
+def test_reasoning_effort_from_model_cfg(monkeypatch, no_sleep):
+    holder = _install_fake_client(monkeypatch, [_ok_response()])
+    cfg = _ModelCfg(timeout=30)
+    cfg.reasoning_effort = "high"
+    chat(cfg, [{"role": "user", "content": "hi"}])
+    kwargs = holder["client"].completions.kwargs_list[0]
+    assert kwargs.get("reasoning_effort") == "high"
+
+
+def test_reasoning_effort_explicit_arg_overrides(monkeypatch, no_sleep):
+    holder = _install_fake_client(monkeypatch, [_ok_response()])
+    cfg = _ModelCfg(timeout=30)
+    cfg.reasoning_effort = "low"
+    chat(cfg, [{"role": "user", "content": "hi"}], reasoning_effort="medium")
+    kwargs = holder["client"].completions.kwargs_list[0]
+    assert kwargs.get("reasoning_effort") == "medium"
+
+
+def test_normalize_response_extracts_reasoning():
+    from types import SimpleNamespace
+
+    resp = SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(content="done", reasoning_content="thinking...", tool_calls=None),
+            finish_reason="stop",
+        )],
+        usage=SimpleNamespace(prompt_tokens=1, completion_tokens=2),
+    )
+    out = llm_client._normalize_response(resp)
+    assert out["reasoning"] == "thinking..."
+    assert out["content"] == "done"

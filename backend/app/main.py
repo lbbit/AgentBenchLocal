@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from . import config
-from .api import ai, cases, dashboard, datasets, models, questions, scores, settings, tasks, templates
+from .api import ai, cases, chat, dashboard, datasets, models, questions, scores, settings, tasks, templates
 from .api import preview, webdev, webtasks
 from .database import SessionLocal, engine, init_db
 from .utils.response import fail, ok
@@ -44,6 +44,7 @@ ROUTE_TABLE = [
     ("/api/ai", ai.router),                   # 迭代：AI 主控助手
     ("/api/webtasks", webtasks.router),       # 迭代：Web 任务环境与爬取收录
     ("/api/webdev", webdev.router),           # v0.3：前端开发竞技场与作品专区
+    ("/api/chat", chat.router),               # 迭代：多模型并行聊天
 ]
 
 # WebSocket 实时预览（/ws/preview/{case_id}）

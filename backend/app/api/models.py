@@ -26,15 +26,20 @@ logger = logging.getLogger("agentbench.api.models")
 _MODEL_SIMPLE_FIELDS = (
     "name", "base_url", "api_key", "model_id",
     "concurrency", "timeout", "temperature", "max_tokens",
-    "context_length", "max_output_tokens",
+    "context_length", "max_output_tokens", "reasoning_effort",
 )
 
 
 def _apply_model_fields(model: ModelConfig, data: dict) -> None:
     """把请求字段写入 ORM（enabled bool→int，extra dict→JSON 字符串）。"""
     for field in _MODEL_SIMPLE_FIELDS:
+        if field == "reasoning_effort":
+            continue  # 单独处理：允许传 null/空串把思考等级清空回「不配置」
         if data.get(field) is not None:
             setattr(model, field, data[field])
+    if "reasoning_effort" in data:
+        value = data.get("reasoning_effort")
+        model.reasoning_effort = (str(value).strip() or None) if value is not None else None
     if data.get("enabled") is not None:
         model.enabled = 1 if data["enabled"] else 0
     if "extra" in data:
@@ -54,6 +59,7 @@ class _TransientModelConfig:
         self.max_tokens = payload.max_tokens
         self.context_length = payload.context_length
         self.max_output_tokens = payload.max_output_tokens
+        self.reasoning_effort = payload.reasoning_effort
 
 
 @router.get("")
@@ -124,6 +130,7 @@ class ModelBatchCreate(BaseModel):
     max_tokens: int = Field(default=8192, ge=1, le=1_000_000)
     context_length: Optional[int] = Field(default=None, ge=1, le=100_000_000)
     max_output_tokens: Optional[int] = Field(default=None, ge=1, le=1_000_000)
+    reasoning_effort: Optional[str] = Field(default=None, max_length=40)
 
 
 @router.post("/batch")
@@ -166,6 +173,7 @@ def batch_create_models(payload: ModelBatchCreate, db: Session = Depends(get_db)
             "max_tokens": payload.max_tokens,
             "context_length": payload.context_length,
             "max_output_tokens": payload.max_output_tokens,
+            "reasoning_effort": payload.reasoning_effort,
         })
         db.add(model)
         created.append(model)

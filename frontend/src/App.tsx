@@ -20,6 +20,7 @@ const TaskDetailPage = lazy(() => import("@/pages/TaskDetail"))
 const TaskListPage = lazy(() => import("@/pages/TaskList"))
 const LiveComparePage = lazy(() => import("@/pages/LiveCompare"))
 const WebDevArenaPage = lazy(() => import("@/pages/WebDevArena"))
+const MultiChatPage = lazy(() => import("@/pages/MultiChat"))
 
 /** 路由懒加载过渡态：页面 chunk 下载期间的居中 spinner */
 function RouteFallback() {
@@ -53,6 +54,7 @@ export default function App() {
               <Route path="/tasks/:id" element={<TaskDetailPage />} />
               <Route path="/live-compare" element={<LiveComparePage />} />
               <Route path="/webdev" element={<WebDevArenaPage />} />
+              <Route path="/chat" element={<MultiChatPage />} />
               <Route path="/reports" element={<ReportsPage />} />
               <Route path="/settings" element={<SettingsPage />} />
               <Route path="*" element={<Navigate to="/dashboard" replace />} />

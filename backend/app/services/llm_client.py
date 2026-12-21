@@ -209,8 +209,11 @@ def _normalize_response(resp: Any) -> dict:
         ]
 
     usage = getattr(resp, "usage", None)
+    # 思考型网关把推理过程放在 message.reasoning_content（与正文分开）
+    reasoning = getattr(message, "reasoning_content", None) if message is not None else None
     return {
         "content": message.content if message is not None else None,
+        "reasoning": reasoning or None,
         "tool_calls": tool_calls,
         "usage": {
             "prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
@@ -231,6 +234,7 @@ def _consume_stream(stream: Any, on_delta: Optional[Callable[[str, str], None]] 
     "content" 正文），供调用方实时展示输出过程；回调异常只告警不中断消费。
     """
     content_parts: list = []
+    reasoning_parts: list = []
     # index → {"id": str, "name": str, "arguments": [str, ...]}（arguments 分片拼接）
     tool_acc: dict = {}
     usage = None
@@ -260,6 +264,7 @@ def _consume_stream(stream: Any, on_delta: Optional[Callable[[str, str], None]] 
         # 思考型网关会把推理过程放在 delta.reasoning_content（与正文分开）
         reasoning = getattr(delta, "reasoning_content", None)
         if reasoning:
+            reasoning_parts.append(reasoning)
             _emit(reasoning, "reasoning")
         if delta.content:
             content_parts.append(delta.content)
@@ -288,6 +293,7 @@ def _consume_stream(stream: Any, on_delta: Optional[Callable[[str, str], None]] 
         ]
     return {
         "content": "".join(content_parts) or None,
+        "reasoning": "".join(reasoning_parts) or None,
         "tool_calls": tool_calls,
         "usage": {
             "prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
@@ -362,6 +368,7 @@ def chat(
     stream: bool = False,
     max_attempts: Optional[int] = None,
     on_delta: Optional[Callable[[str, str], None]] = None,
+    reasoning_effort: Optional[str] = None,
 ) -> dict:
     """对话补全（含 function calling），失败按分类重试。
 
@@ -374,6 +381,8 @@ def chat(
     非流式完全一致（content/tool_calls/usage 已聚合）。
     on_delta(text, kind)：流式增量回调（kind="reasoning"/"content"），
     供调用方实时展示思考与输出过程；非流式调用不生效。
+    reasoning_effort：思考等级（如 low/medium/high）；None 时取 model_cfg
+    上的 reasoning_effort 配置；两者皆空则不向网关传该参数（与旧行为一致）。
     抛出 LLMError（携带 category，message 为中文可读错误）。
     """
     client = _build_client(model_cfg)
@@ -397,6 +406,10 @@ def chat(
     if stream:
         kwargs["stream"] = True
         kwargs["stream_options"] = {"include_usage": True}
+    # 思考等级：显式传参优先，其次模型配置；都没有则不传（保持旧行为）
+    effort = reasoning_effort if reasoning_effort is not None else getattr(model_cfg, "reasoning_effort", None)
+    if effort:
+        kwargs["reasoning_effort"] = effort
 
     last_error: Optional[LLMError] = None
     for attempt in range(attempts):

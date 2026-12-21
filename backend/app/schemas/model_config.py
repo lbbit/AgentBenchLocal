@@ -41,6 +41,8 @@ class ModelConfigCreate(BaseModel):
     context_length: Optional[int] = Field(default=None, ge=1, le=100_000_000)
     # 单次回复最大输出 token；留空 = 自动（网页开发 200000 / 普通对话用 max_tokens）
     max_output_tokens: Optional[int] = Field(default=None, ge=1, le=1_000_000)
+    # 思考等级（reasoning_effort）：留空 = 不配置（与旧行为一致，不向网关传该参数）
+    reasoning_effort: Optional[str] = Field(default=None, max_length=40)
     extra: Optional[dict] = None
 
 
@@ -58,6 +60,7 @@ class ModelConfigUpdate(BaseModel):
     max_tokens: Optional[int] = Field(default=None, ge=1, le=1_000_000)
     context_length: Optional[int] = Field(default=None, ge=1, le=100_000_000)
     max_output_tokens: Optional[int] = Field(default=None, ge=1, le=1_000_000)
+    reasoning_effort: Optional[str] = Field(default=None, max_length=40)
     extra: Optional[dict] = None
 
 
@@ -76,6 +79,7 @@ class ModelConfigOut(BaseModel):
     max_tokens: int
     context_length: Optional[int] = None
     max_output_tokens: Optional[int] = None
+    reasoning_effort: Optional[str] = None
     extra: Optional[dict] = None
     status: Optional[str] = None
     last_test_at: Optional[str] = None
@@ -112,6 +116,7 @@ def model_config_to_dict(m: ModelConfig) -> dict:
         "max_tokens": m.max_tokens,
         "context_length": m.context_length,
         "max_output_tokens": m.max_output_tokens,
+        "reasoning_effort": m.reasoning_effort,
         "extra": extra,
         "status": m.status or "unknown",
         "last_test_at": iso(m.last_test_at),

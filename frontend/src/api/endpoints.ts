@@ -57,6 +57,10 @@ import type {
   WebdevWorkDetail,
   WebdevTaskItem,
   WebdevCrawlResult,
+  ChatSession,
+  ChatSessionDetail,
+  ChatSendResult,
+  ChatMeta,
 } from "@/api/types"
 
 /* ============================== 健康检查 ============================== */
@@ -385,3 +389,37 @@ export const listWebdevTasks = (): Promise<WebdevTaskItem[]> =>
 /** POST /api/webdev/prompts/crawl 爬取收录前端开发提示词 */
 export const crawlWebdevPrompts = (maxItems = 60): Promise<WebdevCrawlResult> =>
   http.post<WebdevCrawlResult>("/webdev/prompts/crawl", { max_items: maxItems })
+
+
+/* ========================= ??????? chat ========================= */
+
+/** GET /api/chat/meta ?????????????????? */
+export const getChatMeta = (): Promise<ChatMeta> => http.get<ChatMeta>("/chat/meta")
+
+/** GET /api/chat/sessions ???? */
+export const listChatSessions = (): Promise<ChatSession[]> => http.get<ChatSession[]>("/chat/sessions")
+
+/** POST /api/chat/sessions ?????1-6 ???? */
+export const createChatSession = (payload: {
+  title?: string
+  model_ids: number[]
+  params?: Record<string, unknown>
+}): Promise<ChatSession> => http.post<ChatSession>("/chat/sessions", payload)
+
+/** GET /api/chat/sessions/{id} ??????????? */
+export const getChatSession = (id: number): Promise<ChatSessionDetail> =>
+  http.get<ChatSessionDetail>(`/chat/sessions/${id}`)
+
+/** PUT /api/chat/sessions/{id} ??????? / ?? / ????? */
+export const updateChatSession = (id: number, payload: {
+  title?: string
+  model_ids?: number[]
+  params?: Record<string, unknown>
+}): Promise<ChatSession> => http.put<ChatSession>(`/chat/sessions/${id}`, payload)
+
+/** DELETE /api/chat/sessions/{id} ???? */
+export const deleteChatSession = (id: number): Promise<void> => http.del<void>(`/chat/sessions/${id}`)
+
+/** POST /api/chat/sessions/{id}/messages ???? ? ???????? */
+export const sendChatMessage = (id: number, content: string, params?: Record<string, unknown>): Promise<ChatSendResult> =>
+  http.post<ChatSendResult>(`/chat/sessions/${id}/messages`, { content, params })

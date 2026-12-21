@@ -33,6 +33,9 @@ class ModelConfig(Base):
     # 单次回复最大输出 token（如 65536）；NULL = 自动
     # （网页开发引擎用 200000，普通对话用 max_tokens）
     max_output_tokens: Mapped[Optional[int]] = mapped_column(Integer)
+    # 思考等级（reasoning_effort）：NULL = 不配置（与旧行为一致，不传该参数）；
+    # 可选值见 schemas.model_config.REASONING_EFFORT_CHOICES
+    reasoning_effort: Mapped[Optional[str]] = mapped_column(Text)
     # 其他推理参数，TEXT 存 JSON
     extra: Mapped[Optional[str]] = mapped_column(Text)
     # unknown/ok/error（连通性测试结果）

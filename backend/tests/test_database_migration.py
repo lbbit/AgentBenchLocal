@@ -108,6 +108,7 @@ def test_migration_adds_model_context_columns(tmp_path):
     columns = {col["name"] for col in inspect(engine).get_columns("model_configs")}
     assert "context_length" in columns
     assert "max_output_tokens" in columns
+    assert "reasoning_effort" in columns
     with engine.connect() as conn:
         row = conn.execute(text(
             "SELECT name, context_length, max_output_tokens FROM model_configs"

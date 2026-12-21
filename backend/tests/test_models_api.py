@@ -220,3 +220,21 @@ def test_batch_create_models(client):
 
     listed = client.get(BASE).json()["data"]
     assert sorted(m["model_id"] for m in listed) == ["m1", "m2", "m3"]
+
+
+
+def test_reasoning_effort_roundtrip(client):
+    """reasoning_effort??????????????? None?= ????????????"""
+    created = _create(client, name="??????", reasoning_effort="high")["data"]
+    assert created["reasoning_effort"] == "high"
+
+    listed = client.get(BASE).json()["data"]
+    assert listed[0]["reasoning_effort"] == "high"
+
+    # ???????
+    updated = client.put(f"{BASE}/{created['id']}", json={"reasoning_effort": "low"}).json()["data"]
+    assert updated["reasoning_effort"] == "low"
+
+    # ?????? None??????????
+    plain = _create(client, name="???????")["data"]
+    assert plain.get("reasoning_effort") is None

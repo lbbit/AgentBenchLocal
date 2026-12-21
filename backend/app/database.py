@@ -97,5 +97,8 @@ def _ensure_schema_upgrades(target_engine=None):
             if "max_output_tokens" not in model_columns:
                 conn.execute(text("ALTER TABLE model_configs ADD COLUMN max_output_tokens INTEGER"))
                 logger.info("已迁移: model_configs 表补充 max_output_tokens 列")
+            if "reasoning_effort" not in model_columns:
+                conn.execute(text("ALTER TABLE model_configs ADD COLUMN reasoning_effort TEXT"))
+                logger.info("已迁移: model_configs 表补充 reasoning_effort 列")
         for name, ddl in _EXTRA_INDEXES:
             conn.execute(text(ddl))

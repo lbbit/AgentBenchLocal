@@ -8,6 +8,7 @@ import {
   LayoutDashboard,
   Library,
   ListChecks,
+  MessagesSquare,
   Settings,
   type LucideIcon,
 } from "lucide-react"
@@ -30,6 +31,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: "/tasks", label: "评测任务", icon: ListChecks },
   { to: "/webdev", label: "前端开发", icon: Code2 },
   { to: "/live-compare", label: "实时对比", icon: Columns3 },
+  { to: "/chat", label: "多模型聊天", icon: MessagesSquare },
   { to: "/reports", label: "对比报告", icon: BarChart3 },
   { to: "/settings", label: "系统设置", icon: Settings },
 ]

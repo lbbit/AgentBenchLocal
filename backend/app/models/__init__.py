@@ -13,6 +13,7 @@ from .score import Score
 from .report import Report
 from .setting import Setting
 from .download_job import DownloadJob
+from .chat import ChatSession, ChatMessage
 
 __all__ = [
     "Question",
@@ -25,4 +26,6 @@ __all__ = [
     "Report",
     "Setting",
     "DownloadJob",
+    "ChatSession",
+    "ChatMessage",
 ]

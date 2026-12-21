@@ -1,21 +1,21 @@
 /**
  * 前端开发竞技场（/webdev）—— AI 纯前端开发评测专区。
  *
- * Tab1 并行竞技场：选择包含 web_dev 用例的任务 → 最多 4 个用例同屏并排，
+ * Tab1 并行竞技场：选择包含 web_dev 用例的任务 → 全部用例同屏并排（1-4 列可选，
+ *   默认 2 列；上一版只能看前 4 个窗口，现改为全部展示 + 可设每屏上限），
  *   每格 iframe 轮询加载 /api/webdev/works/{id}/html，实时观看各模型
- *   "写代码 → 落盘 → 自审改稿" 的开发过程演进；全部完成后可一键触发
- *   裁判打分（统一五维 Rubric），窗格底部展示得分。
+ *   "写代码 → 落盘 → 自审改稿" 的开发过程演进；每个窗格可单窗放大查看；
+ *   全部完成后可一键触发裁判打分（统一五维 Rubric），窗格底部展示得分。
  * Tab2 作品集：成品作品网格（缩略预览 / 模型 / 得分 / 耗时 / token），
  *   点击卡片弹出详情：完整成品预览 + 题目提示词 + 五维评分明细。
  */
 import {
   Gavel,
   Inbox,
-  LayoutGrid,
   Loader2,
+  Maximize2,
   Play,
   RefreshCw,
-  Rows2,
   Sparkles,
   Timer,
   Coins,
@@ -67,8 +67,8 @@ import { cn } from "@/lib/utils"
 
 /* ============================== 常量与类型 ============================== */
 
-/** 竞技场最多同屏对比的用例数 */
-const MAX_SLOTS = 4
+/** 每个窗格的列数档位（= 每行展示几个窗格）：1 单列 / 2 / 3 / 4 列 */
+const COLUMN_OPTIONS = [1, 2, 3, 4] as const
 /** 用例状态轮询间隔（ms） */
 const CASE_POLL_MS = 5000
 /** 运行中成品 HTML 轮询刷新间隔（ms）：引擎每轮落盘后 iframe 重载即可看到演进 */
@@ -215,11 +215,14 @@ function ArenaPane({
   modelName,
   large,
   finalScore,
+  onZoom,
 }: {
   caseRun: ArenaCase
   modelName: string
   large: boolean
   finalScore?: number | null
+  /** 点击放大查看（全屏 Dialog） */
+  onZoom?: () => void
 }) {
   const running = caseRun.status === "running"
   const terminal = TERMINAL_STATUSES.has(caseRun.status)
@@ -251,7 +254,20 @@ function ArenaPane({
             {caseRun.question_title || `题目 #${caseRun.question_id}`}
           </span>
         </div>
-        <StatusBadge status={caseRun.status} />
+        <div className="flex shrink-0 items-center gap-1.5">
+          <StatusBadge status={caseRun.status} />
+          {onZoom && (
+            <button
+              type="button"
+              onClick={onZoom}
+              aria-label="放大查看"
+              title="放大查看"
+              className="rounded-md border border-border p-1 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
       <div
         className={cn(
@@ -306,7 +322,9 @@ function ArenaTab() {
   /** case_run_id → 裁判总分（作品打分接口同步拉取） */
   const [scores, setScores] = useState<Map<number, number | null>>(new Map())
   const [models, setModels] = useState<ModelConfig[]>([])
-  const [layout, setLayout] = useState<2 | 4>(4)
+  const [columns, setColumns] = useState<(typeof COLUMN_OPTIONS)[number]>(2)
+  /** 每屏最多显示窗格数（0 = 显示全部）；默认 12，可切「全部显示」 */
+  const [slotLimit, setSlotLimit] = useState<number>(12)
   const [actionBusy, setActionBusy] = useState(false)
   const pollRef = useRef<number | null>(null)
 
@@ -426,8 +444,27 @@ function ArenaTab() {
     }
   }
 
-  const visibleCases = cases.slice(0, MAX_SLOTS)
-  const gridCls = layout === 4 ? "grid grid-cols-1 gap-4 lg:grid-cols-2" : "grid grid-cols-1 gap-4"
+  /** 全部用例（排序：按模型分组、按 id 升序），最多按 slotLimit 截断（0 = 全部） */
+  const orderedCases = useMemo(() => {
+    const list = [...cases]
+    list.sort((a, b) => {
+      if (a.model_config_id !== b.model_config_id) return a.model_config_id - b.model_config_id
+      return a.id - b.id
+    })
+    return list
+  }, [cases])
+  const visibleCases = slotLimit > 0 ? orderedCases.slice(0, slotLimit) : orderedCases
+  /** 每行列数 → Tailwind grid-cols（1 列时大容器单列铺满，4 列时窄屏 2 列） */
+  const gridCls =
+    columns === 1
+      ? "grid grid-cols-1 gap-4"
+      : columns === 2
+        ? "grid grid-cols-1 gap-4 lg:grid-cols-2"
+        : columns === 3
+          ? "grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
+          : "grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4"
+  /** 单窗放大状态：null = 未放大 */
+  const [zoomedCase, setZoomedCase] = useState<ArenaCase | null>(null)
 
   return (
     <div className="space-y-4">
@@ -448,25 +485,36 @@ function ArenaTab() {
             ))}
           </SelectContent>
         </Select>
-        <div className="flex items-center rounded-md border">
-          <Button
-            variant={layout === 2 ? "secondary" : "ghost"}
-            size="sm"
-            className="h-8 rounded-r-none px-2"
-            onClick={() => setLayout(2)}
-            aria-label="两格布局"
-          >
-            <Rows2 className="h-4 w-4" aria-hidden="true" />
-          </Button>
-          <Button
-            variant={layout === 4 ? "secondary" : "ghost"}
-            size="sm"
-            className="h-8 rounded-l-none px-2"
-            onClick={() => setLayout(4)}
-            aria-label="四格布局"
-          >
-            <LayoutGrid className="h-4 w-4" aria-hidden="true" />
-          </Button>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-muted-foreground">列数</span>
+          <div className="flex items-center rounded-md border">
+            {COLUMN_OPTIONS.map(n => (
+              <Button
+                key={n}
+                variant={columns === n ? "secondary" : "ghost"}
+                size="sm"
+                className={cn("h-8 px-2", n === 1 && "rounded-l-md", n === 4 && "rounded-r-md")}
+                onClick={() => setColumns(n)}
+                aria-label={`每行 ${n} 列`}
+                title={`每行 ${n} 列`}
+              >
+                {n}
+              </Button>
+            ))}
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-muted-foreground">显示</span>
+          <Select value={String(slotLimit)} onValueChange={value => setSlotLimit(Number(value))}>
+            <SelectTrigger className="h-8 w-[120px]">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="12">前 12 个</SelectItem>
+              <SelectItem value="24">前 24 个</SelectItem>
+              <SelectItem value="0">全部（{cases.length}）</SelectItem>
+            </SelectContent>
+          </Select>
         </div>
         <div className="ml-auto flex items-center gap-2">
           <Button variant="outline" size="sm" onClick={() => taskId != null && void loadCases(taskId)} disabled={taskId == null}>
@@ -507,21 +555,58 @@ function ArenaTab() {
           }
         />
       ) : (
-        <div className={gridCls}>
-          {visibleCases.map(caseRun => (
-            <Card key={caseRun.id} className="overflow-hidden">
-              <CardContent className="p-3">
-                <ArenaPane
-                  caseRun={caseRun}
-                  modelName={modelMap.get(caseRun.model_config_id) ?? `模型 #${caseRun.model_config_id}`}
-                  large={layout === 2}
-                  finalScore={scores.get(caseRun.id) ?? null}
-                />
-              </CardContent>
-            </Card>
-          ))}
-        </div>
+        <>
+          {slotLimit > 0 && orderedCases.length > slotLimit && (
+            <p className="text-xs text-muted-foreground">
+              共 {orderedCases.length} 个用例，当前显示前 {slotLimit} 个 · 可切换「显示 → 全部」查看全部窗格
+            </p>
+          )}
+          <div className={gridCls}>
+            {visibleCases.map(caseRun => (
+              <Card key={caseRun.id} className="overflow-hidden">
+                <CardContent className="p-3">
+                  <ArenaPane
+                    caseRun={caseRun}
+                    modelName={modelMap.get(caseRun.model_config_id) ?? `模型 #${caseRun.model_config_id}`}
+                    large={columns === 1}
+                    finalScore={scores.get(caseRun.id) ?? null}
+                    onZoom={() => setZoomedCase(caseRun)}
+                  />
+                </CardContent>
+              </Card>
+            ))}
+          </div>
+        </>
       )}
+
+      {/* 单窗放大：全屏 Dialog，iframe 铺满查看成品 */}
+      <Dialog open={zoomedCase !== null} onOpenChange={open => (open ? null : setZoomedCase(null))}>
+        <DialogContent className="flex h-[92vh] w-[95vw] max-w-[95vw] flex-col gap-3 p-4">
+          <DialogHeader className="shrink-0 space-y-1">
+            <DialogTitle className="flex flex-wrap items-center gap-2 text-base">
+              <Badge variant="secondary" className="font-medium">
+                {zoomedCase ? (modelMap.get(zoomedCase.model_config_id) ?? `模型 #${zoomedCase.model_config_id}`) : ""}
+              </Badge>
+              <span className="text-sm font-normal text-muted-foreground">
+                {zoomedCase?.question_title || (zoomedCase ? `题目 #${zoomedCase.question_id}` : "")}
+              </span>
+            </DialogTitle>
+            <DialogDescription>
+              {zoomedCase ? `用例 #${zoomedCase.id} · ${CASE_STATUS_LABEL[zoomedCase.status] ?? zoomedCase.status}` : ""}
+            </DialogDescription>
+          </DialogHeader>
+          {zoomedCase && (
+            <div className="relative min-h-0 flex-1 overflow-hidden rounded-lg border bg-white">
+              <iframe
+                src={webdevWorkHtmlUrl(zoomedCase.id)}
+                title={`用例 #${zoomedCase.id} 放大预览`}
+                className="absolute inset-0 h-full w-full"
+                sandbox="allow-scripts allow-forms allow-pointer-lock allow-popups"
+              />
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

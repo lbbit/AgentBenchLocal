@@ -172,6 +172,8 @@ export interface ModelConfig {
   context_length?: number | null
   /** 单次回复最大输出 token；null = 自动 */
   max_output_tokens?: number | null
+  /** 思考等级 reasoning_effort（none/minimal/low/medium/high/xhigh/max）；null = 不配置 */
+  reasoning_effort?: string | null
   /** 其他推理参数（JSON） */
   extra?: Record<string, unknown> | null
   status: ModelStatus
@@ -191,6 +193,7 @@ export interface ModelUpsertPayload {
   max_tokens?: number
   context_length?: number | null
   max_output_tokens?: number | null
+  reasoning_effort?: string | null
   enabled?: boolean
   extra?: Record<string, unknown>
 }
@@ -215,6 +218,7 @@ export interface ModelBatchPayload {
   max_tokens?: number
   context_length?: number | null
   max_output_tokens?: number | null
+  reasoning_effort?: string | null
   enabled?: boolean
 }
 export interface ModelBatchResult {
@@ -897,4 +901,63 @@ export interface HealthInfo {
   status: string
   version: string
   db: string
+}
+
+
+/* ============================== ??????? chat ============================== */
+
+/** ???????????????????????? */
+export interface ChatSessionParams {
+  temperature?: number | null
+  reasoning_effort?: string | null
+  max_tokens?: number | null
+  system_prompt?: string | null
+  /** ??????{ "<model_config_id>": { temperature?, reasoning_effort?, max_tokens? } } */
+  per_model?: Record<string, Partial<Pick<ChatSessionParams, "temperature" | "reasoning_effort" | "max_tokens">>>
+}
+
+/** ????????GET /api/chat/sessions ???? */
+export interface ChatSession {
+  id: number
+  title: string
+  model_ids: number[]
+  params: ChatSessionParams
+  message_count?: number
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+/** ????????user ?? + ?????? assistant? */
+export interface ChatMessage {
+  id: number
+  session_id: number
+  turn_index: number
+  role: "user" | "assistant" | string
+  model_config_id?: number | null
+  model_name?: string | null
+  content?: string | null
+  reasoning?: string | null
+  prompt_tokens?: number | null
+  completion_tokens?: number | null
+  duration_ms?: number | null
+  error?: string | null
+  created_at?: string | null
+}
+
+/** GET /api/chat/sessions/{id} ??????????? */
+export interface ChatSessionDetail extends ChatSession {
+  messages: ChatMessage[]
+}
+
+/** POST /api/chat/sessions/{id}/messages ????? user ?? + ??????? */
+export interface ChatSendResult {
+  turn_index: number
+  user_message: ChatMessage
+  replies: ChatMessage[]
+}
+
+/** GET /api/chat/meta ??? */
+export interface ChatMeta {
+  reasoning_effort_options: string[]
+  max_models: number
 }

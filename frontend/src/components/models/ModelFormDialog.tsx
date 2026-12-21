@@ -22,6 +22,7 @@ import type {
   ModelUpsertPayload,
 } from "@/api/types"
 import { truncateText } from "@/components/shared/format"
+import { REASONING_EFFORT_OPTIONS } from "@/components/shared/reasoningEffort"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -32,6 +33,13 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { toast } from "@/components/ui/use-toast"
 
@@ -94,6 +102,7 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
   const [maxTokens, setMaxTokens] = useState("8192")
   const [contextLength, setContextLength] = useState("")
   const [maxOutputTokens, setMaxOutputTokens] = useState("")
+  const [reasoningEffort, setReasoningEffort] = useState("")
   const [enabled, setEnabled] = useState(true)
   const [errors, setErrors] = useState<FormErrors>({})
   const [saving, setSaving] = useState(false)
@@ -122,6 +131,7 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
     setMaxTokens(String(model?.max_tokens ?? 8192))
     setContextLength(model?.context_length ? String(model.context_length) : "")
     setMaxOutputTokens(model?.max_output_tokens ? String(model.max_output_tokens) : "")
+    setReasoningEffort(model?.reasoning_effort ?? "")
     setEnabled(model === null ? true : Boolean(model.enabled))
     setErrors({})
     setTestResult(null)
@@ -176,6 +186,7 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
       // 可选字段：留空传 null（后端语义 = 自动）
       context_length: contextLength.trim() === "" ? null : Number(contextLength),
       max_output_tokens: maxOutputTokens.trim() === "" ? null : Number(maxOutputTokens),
+      reasoning_effort: reasoningEffort.trim() === "" ? null : reasoningEffort.trim(),
       enabled,
     }
     const key = apiKey.trim()
@@ -196,6 +207,7 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
       max_tokens: Number(maxTokens),
       context_length: contextLength.trim() === "" ? null : Number(contextLength),
       max_output_tokens: maxOutputTokens.trim() === "" ? null : Number(maxOutputTokens),
+      reasoning_effort: reasoningEffort.trim() === "" ? null : reasoningEffort.trim(),
       enabled,
     }
     const key = apiKey.trim()
@@ -564,6 +576,45 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
                 思考型模型建议 ≥65536（思考 token 计入输出配额）。
               </p>
             </div>
+          </div>
+          {/* 思考等级 reasoning_effort：可选项尽量覆盖各厂商取值；留空 = 不配置（与旧行为一致） */}
+          <div className="space-y-1.5">
+            <Label htmlFor="model-reasoning-effort">思考等级 reasoning_effort</Label>
+            <div className="flex items-center gap-2">
+              <Select
+                value={reasoningEffort === "" ? "__none__" : reasoningEffort}
+                onValueChange={next => setReasoningEffort(next === "__none__" ? "" : next)}
+              >
+                <SelectTrigger id="model-reasoning-effort" className="max-w-sm">
+                  <SelectValue placeholder="不配置（跟随模型默认）" />
+                </SelectTrigger>
+                <SelectContent>
+                  {REASONING_EFFORT_OPTIONS.map(option => (
+                    <SelectItem
+                      key={option.value || "__none__"}
+                      value={option.value || "__none__"}
+                    >
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              {reasoningEffort !== "" && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setReasoningEffort("")}
+                >
+                  清空
+                </Button>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              思考型模型（GLM / Qwen / DeepSeek 等）可调推理强度：不配置 = 不向网关传该参数（与旧行为一致）。
+              不同模型支持的值不一样（常见 none / minimal / low / medium / high / xhigh / max），
+              界面选项为各厂商取值并集，选一个网关不接受的值会报参数错误 —— 换一个或留空即可。
+            </p>
           </div>
           <div className="flex items-center justify-between rounded-md border p-3">
             <div className="space-y-0.5">
