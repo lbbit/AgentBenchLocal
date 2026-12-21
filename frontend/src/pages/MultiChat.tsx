@@ -189,6 +189,8 @@ export default function MultiChatPage() {
   const [sending, setSending] = useState(false)
   const [input, setInput] = useState("")
   const [showParams, setShowParams] = useState(false)
+  /** 对话框列数（1-4）：1 单列大气泡 / 2 / 3 / 4 列并排 */
+  const [columns, setColumns] = useState<1 | 2 | 3 | 4>(2)
 
   // 新建会话对话框
   const [createOpen, setCreateOpen] = useState(false)
@@ -452,6 +454,21 @@ export default function MultiChatPage() {
                   <SlidersHorizontal aria-hidden="true" />
                   会话参数
                 </Button>
+                <div className="flex items-center rounded-md border">
+                  {([1, 2, 3, 4] as const).map(n => (
+                    <Button
+                      key={n}
+                      variant={columns === n ? "secondary" : "ghost"}
+                      size="sm"
+                      className="h-8 w-8 px-0 tabular-nums"
+                      onClick={() => setColumns(n)}
+                      aria-label={`每行 ${n} 列`}
+                      title={`每行 ${n} 列`}
+                    >
+                      {n}
+                    </Button>
+                  ))}
+                </div>
                 <Button variant="ghost" size="sm" className="text-destructive" onClick={() => void handleDelete()}>
                   <Trash2 aria-hidden="true" />
                   删除会话
@@ -533,7 +550,7 @@ export default function MultiChatPage() {
               ) : (
                 <div
                   className="grid gap-3"
-                  style={{ gridTemplateColumns: `repeat(${Math.min(columnsData.length, 3)}, minmax(0, 1fr))` }}
+                  style={{ gridTemplateColumns: `repeat(${Math.max(1, Math.min(columns, columnsData.length))}, minmax(0, 1fr))` }}
                 >
                   {columnsData.map(({ model, items }) => (
                     <Card key={model.id} className="flex min-h-[420px] min-w-0 flex-col overflow-hidden">
