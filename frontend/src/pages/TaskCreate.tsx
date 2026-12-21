@@ -89,6 +89,7 @@ export default function TaskCreatePage() {
     maxRetries: 2,
     judgeModelId: JUDGE_NONE,
     maxSteps: 12,
+    maxRounds: 2,
     enableTools: true,
     enablePython: true,
   })
@@ -237,6 +238,7 @@ export default function TaskCreatePage() {
           ? JUDGE_NONE
           : String(config.judge_model_id),
       maxSteps: typeof agent?.max_steps === "number" ? agent.max_steps : 12,
+      maxRounds: typeof agent?.max_rounds === "number" ? agent.max_rounds : 2,
       enableTools: agent?.enable_tools !== false,
       enablePython: agent?.enable_python !== false,
     })
@@ -281,12 +283,14 @@ export default function TaskCreatePage() {
   // onEstimatedCount 必须稳定（QuestionPicker 的防抖效果依赖它），setEstimatedCount 天然稳定
   const handleEstimatedCount = useCallback((count: number) => setEstimatedCount(count), [])
 
-  /** 步骤2 是否有效：条件模式需选数据集且预估题数 > 0；精选模式需勾选 ≥ 1 题 */
+  /** 步骤2 是否有效：条件模式需有筛选条件（数据集或分类/难度）且预估题数 > 0；精选模式需勾选 ≥ 1 题 */
   const step2Valid = useMemo(() => {
     if (pickerValue.mode === "pick") {
       return pickerValue.picked.length > 0
     }
-    return pickerValue.datasets.length > 0 && estimatedCount > 0
+    const hasFilter =
+      pickerValue.datasets.length > 0 || pickerValue.category !== "all" || pickerValue.difficulty !== "all"
+    return hasFilter && estimatedCount > 0
   }, [pickerValue, estimatedCount])
 
   /** 组装 question_filter（提交用） */
@@ -319,6 +323,7 @@ export default function TaskCreatePage() {
         max_retries: Math.min(10, Math.max(0, Math.round(advanced.maxRetries))),
         agent_config: {
           max_steps: advanced.maxSteps,
+          max_rounds: advanced.maxRounds,
           enable_tools: advanced.enableTools,
           enable_python: advanced.enablePython,
         },
@@ -423,8 +428,10 @@ export default function TaskCreatePage() {
                   <span className="text-muted-foreground">
                     {pickerValue.mode === "pick"
                       ? "请至少勾选 1 道题目"
-                      : pickerValue.datasets.length === 0
-                        ? "请至少选择 1 个数据集"
+                      : pickerValue.datasets.length === 0 &&
+                          pickerValue.category === "all" &&
+                          pickerValue.difficulty === "all"
+                        ? "请选择数据集，或选择分类 / 难度"
                         : "当前筛选条件下没有题目，请调整筛选"}
                   </span>
                 )}

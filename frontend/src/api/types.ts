@@ -256,6 +256,8 @@ export interface QuestionFilter {
 /** Agent 执行配置（eval_tasks.agent_config JSON 结构） */
 export interface AgentConfig {
   max_steps?: number
+  /** 前端开发（web_dev）轮数：初稿 + 自审改进总轮数（1-8，默认 2） */
+  max_rounds?: number
   enable_tools?: boolean
   enable_python?: boolean
 }

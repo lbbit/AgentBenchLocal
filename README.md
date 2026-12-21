@@ -227,7 +227,7 @@ agentbench-local/
 ## 🧪 测试与质量
 
 ```bash
-# 后端全量测试（409 个）
+# 后端全量测试（411 个）
 cd backend && .venv/Scripts/python -m pytest -q
 
 # 性能基准（独立临时库，不触碰真实数据）

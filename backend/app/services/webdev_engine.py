@@ -209,7 +209,7 @@ def _normalize_config(agent_config, question) -> WebDevConfig:
         if metadata.get(key) is not None:
             raw[key] = metadata[key]
     try:
-        max_rounds = max(1, min(4, int(raw.get("max_rounds", 2))))
+        max_rounds = max(1, min(8, int(raw.get("max_rounds", 2))))
     except (TypeError, ValueError):
         max_rounds = 2
     try:

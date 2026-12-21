@@ -1,7 +1,7 @@
 /**
  * 向导步骤3：高级配置表单。
  * 并发数（1-16）、失败重试次数（0-10）、裁判模型下拉（可选「不使用」）、
- * Agent 配置（max_steps 滑杆 4-24、启用工具 Switch、启用 Python 沙箱 Switch）。
+ * Agent 配置（max_steps 滑杆 4-64、前端开发轮数 max_rounds 1-8、启用工具 Switch、启用 Python 沙箱 Switch）。
  * 受控组件：值与变更回调由父级（TaskCreate 页）持有，提交时组装 payload。
  */
 import { Bot } from "lucide-react"
@@ -29,6 +29,8 @@ export interface AdvancedConfigValue {
   /** JUDGE_NONE 或模型 id 字符串 */
   judgeModelId: string
   maxSteps: number
+  /** 前端开发（web_dev）轮数：初稿 + 自审改进总轮数（1-8） */
+  maxRounds: number
   enableTools: boolean
   enablePython: boolean
 }
@@ -148,12 +150,21 @@ export function AdvancedConfigForm({ value, onChange, models }: AdvancedConfigFo
         <p className="text-sm font-medium">Agent 执行配置</p>
         <RangeSlider
           label="最大步数（max_steps）"
-          description="单次执行中「思考→工具→观察」循环的最大轮数，达到后强制模型给出最终答案"
+          description="单次执行中「思考→工具→观察」循环的最大轮数（4-64），达到后强制模型给出最终答案；适用于 Agent / Web Agent 类题目，前端开发题请用下面的「前端开发轮数」"
           value={value.maxSteps}
           min={4}
-          max={24}
+          max={64}
           unit="步"
           onChange={maxSteps => onChange({ ...value, maxSteps })}
+        />
+        <RangeSlider
+          label="前端开发轮数（max_rounds）"
+          description="前端开发（web_dev）题目的「初稿 → 自审改进」总轮数（1-8，默认 2）；轮数越多迭代打磨越充分，耗时也越长"
+          value={value.maxRounds}
+          min={1}
+          max={8}
+          unit="轮"
+          onChange={maxRounds => onChange({ ...value, maxRounds })}
         />
         <SwitchRow
           label="启用工具（Function Calling）"

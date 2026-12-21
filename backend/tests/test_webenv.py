@@ -261,6 +261,18 @@ class TestWebtaskSeed:
 # 预览中枢
 # ---------------------------------------------------------------------------
 
+class TestWebAgentEngineConfig:
+    """Web Agent ????????max_steps ????? 64??? agent_engine??"""
+
+    def test_max_steps_cap_is_64(self):
+        from app.services import web_agent_engine
+
+        assert web_agent_engine.MAX_STEPS_CAP == 64
+        assert web_agent_engine._normalize_config({"max_steps": 64}, {})["max_steps"] == 64
+        assert web_agent_engine._normalize_config({"max_steps": 200}, {})["max_steps"] == 64
+        assert web_agent_engine._normalize_config({}, {})["max_steps"] == 20
+
+
 class TestPreviewHub:
     def test_push_and_since(self):
         hub.reset_case(9001)

@@ -187,9 +187,18 @@ class TestRunWebdevCase:
     def test_config_from_metadata(self):
         question = _fake_question(metadata={"max_rounds": 9, "time_budget_seconds": 30, "temperature": 0.5})
         cfg = webdev_engine._normalize_config(None, question)
-        assert cfg.max_rounds == 4  # 夹取到上限 4
+        assert cfg.max_rounds == 8  # 夹取到上限 8
         assert cfg.time_budget_seconds == 60  # 夹取到下限 60
         assert cfg.temperature == 0.5
+
+    def test_config_max_rounds_from_agent_config(self):
+        """agent_config.max_rounds（任务创建页「前端开发轮数」）生效并可调大到 8。"""
+        cfg = webdev_engine._normalize_config({"max_rounds": 8}, _fake_question())
+        assert cfg.max_rounds == 8
+        cfg_default = webdev_engine._normalize_config(None, _fake_question())
+        assert cfg_default.max_rounds == 2
+        cfg_clamped = webdev_engine._normalize_config({"max_rounds": 99}, _fake_question())
+        assert cfg_clamped.max_rounds == 8
 
     def test_max_output_tokens_override(self, monkeypatch):
         """模型配置 max_output_tokens 时优先生效（覆盖引擎默认上限）。"""

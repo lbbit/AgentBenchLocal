@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover - 环境缺失路径
 
 
 DEFAULT_MAX_STEPS = 20
-MAX_STEPS_CAP = 40
+MAX_STEPS_CAP = 64
 DEFAULT_TIME_BUDGET_SECONDS = 600
 VIEWPORT = {"width": 1280, "height": 800}
 PAGE_ACTION_TIMEOUT_MS = 8000

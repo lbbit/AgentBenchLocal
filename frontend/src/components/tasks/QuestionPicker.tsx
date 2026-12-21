@@ -12,9 +12,9 @@
 import { Database, Gauge, Inbox, Search, Shapes, Tag, X } from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
 
-import { listDatasets, listQuestions } from "@/api/endpoints"
+import { getQuestionStats, listQuestions } from "@/api/endpoints"
 import type { Question } from "@/api/types"
-import { CATEGORY_OPTIONS, DIFFICULTY_OPTIONS } from "@/components/shared/badges"
+import { CATEGORY_OPTIONS, DIFFICULTY_OPTIONS, getDatasetMeta } from "@/components/shared/badges"
 import { EmptyStateCard } from "@/components/shared/display"
 import { truncateText } from "@/components/shared/format"
 import { Input } from "@/components/ui/input"
@@ -97,13 +97,18 @@ export function QuestionPicker({ value, onChange, onEstimatedCount }: QuestionPi
   const [results, setResults] = useState<Question[]>([])
   const [resultsLoading, setResultsLoading] = useState(false)
 
-  // 数据集目录（含已入库数量，供 chip 展示）
+  // 数据集 chips 目录：来自题库统计的 by_dataset（覆盖全部数据集，含 webdev / webagent / safety 等
+  // 非下载来源的题库），不再依赖 /api/datasets 的下载目录（那里只有 7 个公开数据集）。
   useEffect(() => {
     let cancelled = false
-    listDatasets()
-      .then(data => {
+    getQuestionStats()
+      .then(stats => {
         if (!cancelled) {
-          setDatasetCatalog(data.map(item => ({ key: item.key, name: item.name, count: item.count })))
+          const entries = Object.entries(stats.by_dataset ?? {})
+            .filter(([, count]) => count > 0)
+            .sort((a, b) => b[1] - a[1])
+            .map(([key, count]) => ({ key, name: getDatasetMeta(key).label, count }))
+          setDatasetCatalog(entries)
         }
       })
       .catch(() => {
@@ -159,28 +164,37 @@ export function QuestionPicker({ value, onChange, onEstimatedCount }: QuestionPi
   }, [value.mode, search, tag])
 
   /**
-   * 条件模式预估题数：对每个已选数据集并行请求 page_size=1 取 total 求和。
-   * dataset 是单值等值过滤，逐数据集 total 相加即为多数据集精确总数。
+   * 条件模式预估题数。
+   * - 选了数据集：对每个已选数据集并行请求 page_size=1 取 total 求和
+   *   （dataset 为单值等值过滤，逐数据集 total 相加即为多数据集精确总数）；
+   * - 未选数据集但选了分类/难度：直接按 category/difficulty 请求一次取 total
+   *   （支持「只看前端开发题」「只看安全拒答题」这类按分类选题的用法）。
    */
   const estimateTotal = useCallback(async (signal: { cancelled: boolean }) => {
-    if (value.mode !== "filter" || value.datasets.length === 0) {
+    if (value.mode !== "filter") {
+      return
+    }
+    const category = value.category === FILTER_ALL ? undefined : value.category
+    const difficulty = value.difficulty === FILTER_ALL ? undefined : value.difficulty
+    const hasCondition = value.datasets.length > 0 || category !== undefined || difficulty !== undefined
+    if (!hasCondition) {
       onEstimatedCount(0)
       return
     }
     try {
-      const totals = await Promise.all(
-        value.datasets.map(dataset =>
-          listQuestions({
-            dataset,
-            category: value.category === FILTER_ALL ? undefined : value.category,
-            difficulty: value.difficulty === FILTER_ALL ? undefined : value.difficulty,
-            page: 1,
-            page_size: 1,
-          }).then(data => data.total)
+      let sum: number
+      if (value.datasets.length > 0) {
+        const totals = await Promise.all(
+          value.datasets.map(dataset =>
+            listQuestions({ dataset, category, difficulty, page: 1, page_size: 1 }).then(data => data.total)
+          )
         )
-      )
+        sum = totals.reduce((acc, item) => acc + item, 0)
+      } else {
+        const data = await listQuestions({ category, difficulty, page: 1, page_size: 1 })
+        sum = data.total
+      }
       if (!signal.cancelled) {
-        const sum = totals.reduce((acc, item) => acc + item, 0)
         // 数量上限生效时预估取 min(总数, limit)
         const limit = Number(value.limit)
         onEstimatedCount(Number.isFinite(limit) && limit > 0 ? Math.min(sum, limit) : sum)
@@ -263,7 +277,7 @@ export function QuestionPicker({ value, onChange, onEstimatedCount }: QuestionPi
         <div className="space-y-4">
           {/* 数据集多选 */}
           <div className="space-y-2">
-            <Label>数据集（可多选，至少选 1 个）</Label>
+            <Label>数据集（可多选；不选则按分类 / 难度筛选全部数据集）</Label>
             {catalogError ? (
               <p className="text-sm text-destructive">数据集目录加载失败，请确认后端已启动。</p>
             ) : datasetCatalog.length === 0 ? (
