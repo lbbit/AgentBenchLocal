@@ -53,6 +53,15 @@ sudo ./deploy/setup-autostart.sh    # 安装并启用系统服务：开机自启
 
 服务管理：`systemctl status|stop|restart agentbench-local`，日志 `journalctl -u agentbench-local -f`；卸载自启：`sudo systemctl disable --now agentbench-local && sudo rm /etc/systemd/system/agentbench-local.service`。
 
+**公网部署必读：管理员密码保护**
+
+部署到公网服务器时，务必先设置管理员密码（「系统设置 → 管理员密码」）：
+
+- 设置后所有接口（含 WebSocket 与 Web 任务环境页）都需要登录才能访问，未设置 = 免鉴权（仅建议本机使用）；
+- 登录失败 5 次锁定来源 IP 约 10 分钟；密码仅存哈希，明文不回显；
+- 修改密码会使所有已登录会话立即失效；「关闭密码保护」可随时回到免鉴权模式；
+- 建议配合反向代理（nginx/Caddy）启用 HTTPS，避免令牌明文传输。
+
 **手动启动（备选）**
 
 ```bash
