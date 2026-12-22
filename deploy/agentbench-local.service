@@ -1,0 +1,21 @@
+# AgentBench Local systemd 服务模板
+# 占位符由 deploy/setup-autostart.sh 渲染后安装到 /etc/systemd/system/
+# 可用占位符：@REPO_DIR@ @RUN_USER@ @AB_PORT@ @AB_BIND@
+[Unit]
+Description=AgentBench Local 本地大模型评测平台
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@RUN_USER@
+WorkingDirectory=@REPO_DIR@
+Environment=PYTHONUNBUFFERED=1
+Environment=AB_PORT=@AB_PORT@
+Environment=AB_PUBLIC_BASE_URL=http://127.0.0.1:@AB_PORT@
+ExecStart=@REPO_DIR@/backend/.venv/bin/python -m uvicorn app.main:app --host @AB_BIND@ --port @AB_PORT@ --app-dir @REPO_DIR@/backend
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

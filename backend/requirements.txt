@@ -7,4 +7,5 @@ httpx
 openai>=1.30
 psutil
 python-multipart
+requests
 pytest

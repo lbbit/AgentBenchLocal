@@ -36,13 +36,24 @@
 
 ## 🚀 快速开始
 
-**环境要求**：Python 3.10+、Node.js 18+（Windows 10/11；macOS / Linux 见下方手动命令）
+**环境要求**：Python 3.10+、Node.js 18+（Windows 10/11 / Linux / macOS）
 
 - **Windows**：双击 `install.bat` 安装 → 双击 `start.bat` 启动 → 打开 http://127.0.0.1:8000
-- **开发模式**：`start-dev.bat`（后端 8000 热重载 + 前端 5173 HMR）
-- **端口占用**：`set AB_PORT=8010` 后再运行 `start.bat`
+- **Linux / macOS**：`./install.sh` 安装 → `./start.sh` 启动 → 打开 http://127.0.0.1:8000
+- **开发模式**：Windows `start-dev.bat` / Linux·macOS `./start-dev.sh`（后端 8000 热重载 + 前端 5173 HMR）
+- **端口占用**：Windows `set AB_PORT=8010` / Linux·macOS `export AB_PORT=8010` 后再运行启动脚本
 
-**手动启动（macOS / Linux）**
+**Linux 开机自启（systemd）**
+
+```bash
+./install.sh                        # 先完成安装（含前端构建）
+sudo ./deploy/setup-autostart.sh    # 安装并启用系统服务：开机自启 + 崩溃自动重启
+# 自定义端口/监听地址：sudo AB_PORT=8010 AB_BIND=0.0.0.0 ./deploy/setup-autostart.sh
+```
+
+服务管理：`systemctl status|stop|restart agentbench-local`，日志 `journalctl -u agentbench-local -f`；卸载自启：`sudo systemctl disable --now agentbench-local && sudo rm /etc/systemd/system/agentbench-local.service`。
+
+**手动启动（备选）**
 
 ```bash
 cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && cd ..

@@ -4,8 +4,9 @@
 
 ## 1. 一分钟上手
 
-- **环境**：Windows 10/11 + Python 3.10+ + Node.js 18+；后端 venv 在 `backend/.venv`，前端依赖在 `frontend/node_modules`。
-- **启动（生产模式）**：`start.bat`（等价于构建前端 dist 后用 uvicorn 托管静态资源，单端口 8000）。开发模式 `start-dev.bat`（后端 8000 热重载 + Vite 5173）。
+- **环境**：Windows 10/11 / Linux / macOS + Python 3.10+ + Node.js 18+；后端 venv 在 `backend/.venv`，前端依赖在 `frontend/node_modules`。
+- **启动（生产模式）**：Windows `start.bat` / Linux·macOS `./start.sh`（等价于构建前端 dist 后用 uvicorn 托管静态资源，单端口 8000）。开发模式 Windows `start-dev.bat` / Linux·macOS `./start-dev.sh`（后端 8000 热重载 + Vite 5173）。
+- **Linux 开机自启**：`sudo ./deploy/setup-autostart.sh` 安装 systemd 服务（模板 `deploy/agentbench-local.service`；`sudo AB_PORT=8010 AB_BIND=0.0.0.0 ./deploy/setup-autostart.sh` 可覆盖端口/监听；日志 `journalctl -u agentbench-local -f`）。
 - **改后端后必须重启 uvicorn**：FastAPI 没有热重载（除非用 `start-dev.bat`）；改 `services/` 下的进程内状态（如 `_LIVE`、`_RUNS`）尤其要重启进程。
 - **改前端后必须 `npm run build`**：`tsc --noEmit && vite build`，产物在 `frontend/dist`，后端会直接托管它。**只改不建等于没改**（线上页面仍跑旧 bundle）。
 - **访问地址**：http://127.0.0.1:8000；健康检查 `GET /api/health` → 200。
@@ -26,6 +27,14 @@ cd frontend; npm run build
 
 # 直接起后端（本地调试，不经过 bat）
 cd backend; .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+```bash
+# Linux / macOS 等价命令（venv 解释器为 .venv/bin/python）
+cd backend && .venv/bin/python -m pytest -q
+cd backend && .venv/bin/python -m pytest tests/test_scheduler.py -q
+cd frontend && npm run build
+cd backend && .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 ## 3. 架构速览（别放错地方）
