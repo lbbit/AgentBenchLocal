@@ -506,6 +506,112 @@ def _build_messages_from_snapshot(snapshot: dict, model_id: int) -> List[dict]:
     return messages
 
 
+def resend_message(db: Session, session_id: int, turn_index: int,
+                   model_config_id: int) -> dict:
+    """重新回答：对指定轮次的指定模型重新生成回复。
+
+    行为：删除该轮该模型的旧 assistant 消息（连同旧回复一起作废），基于
+    「该轮 user 消息 + 该模型此前历史」重新流式生成。前端随后轮询
+    GET /api/chat/sessions/{id}/live 取流式增量（与普通发送同一条链路）。
+    """
+    session = db.get(ChatSession, session_id)
+    if session is None:
+        raise ValueError(f"会话不存在: {session_id}")
+    model = db.get(ModelConfig, model_config_id)
+    if model is None:
+        raise ValueError(f"模型不存在: {model_config_id}")
+
+    with _LIVE_LOCK:
+        state = _LIVE.get(session_id)
+        if state is not None and state.get("status") == "running":
+            raise ValueError("上一轮回答还在进行中，请稍候")
+
+    # 该轮 user 消息必须存在
+    user_msg = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.session_id == session_id,
+                ChatMessage.turn_index == turn_index,
+                ChatMessage.role == "user")
+        .first()
+    )
+    if user_msg is None:
+        raise ValueError(f"轮次不存在或没有用户消息: turn_index={turn_index}")
+    text = user_msg.content or ""
+
+    # 删除该轮该模型的旧 assistant 回复（重新回答覆盖旧回复）
+    deleted = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.session_id == session_id,
+                ChatMessage.turn_index == turn_index,
+                ChatMessage.role == "assistant",
+                ChatMessage.model_config_id == model_config_id)
+        .delete(synchronize_session=False)
+    )
+    session.updated_at = datetime.now()
+    db.commit()
+    if deleted:
+        logger.info("重新回答：已删除旧回复 session=%s turn=%s model=%s",
+                    session_id, turn_index, model_config_id)
+
+    # 历史 = 该轮之前的所有消息（与发送时一致：该模型只看得到自己的回复）
+    history = (
+        db.query(ChatMessage)
+        .filter(ChatMessage.session_id == session_id, ChatMessage.turn_index < turn_index)
+        .order_by(ChatMessage.turn_index.asc(), ChatMessage.id.asc())
+        .all()
+    )
+    snapshot = {
+        "history": [
+            {"turn_index": m.turn_index, "role": m.role, "model_config_id": m.model_config_id,
+             "content": m.content}
+            for m in history
+        ],
+        "text": text,
+        "model_ids": [model_config_id],
+        "model_names": {model_config_id: model.name},
+        "eff": {model_config_id: _effective_params(session, model_config_id)},
+        "system_prompt": (_parse_json(session.params, {}) or {}).get("system_prompt") or "",
+    }
+
+    model_entries = [
+        {
+            "model_config_id": model_config_id,
+            "model_name": model.name,
+            "content": "",
+            "reasoning": "",
+            "status": _LIVE_MODEL_PENDING,
+            "error": None,
+            "duration_ms": None,
+            "completion_tokens": None,
+            "first_token_ms": None,
+            "elapsed_ms": None,
+        }
+    ]
+    with _LIVE_LOCK:
+        # live 状态 turn_index 保持被重答的轮次；新增 resent 标记（前端可区分展示）
+        _LIVE[session_id] = {
+            "turn_index": turn_index,
+            "status": "running",
+            "started_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
+            "resent": True,
+            "models": {str(model_config_id): model_entries[0]},
+        }
+
+    thread = threading.Thread(
+        target=_run_turn_stream,
+        args=(session_id, turn_index, snapshot),
+        daemon=True,
+        name=f"chat-resend-{session_id}",
+    )
+    thread.start()
+
+    return {
+        "turn_index": turn_index,
+        "model_config_id": model_config_id,
+        "live": get_live_state(session_id),
+    }
+
+
 def send_message(db: Session, session_id: int, content: str,
                  params: Optional[dict] = None) -> dict:
     """发送一条用户消息给会话内所有模型（并行），落库并返回本轮结果。

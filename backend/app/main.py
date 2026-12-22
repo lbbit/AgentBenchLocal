@@ -15,7 +15,8 @@ from sqlalchemy import text
 
 from . import config
 from .api import ai, cases, chat, dashboard, datasets, models, questions, scores, settings, tasks, templates
-from .api import preview, webdev, webtasks
+from .api import auth, preview, webdev, webtasks
+from .api.auth import auth_middleware
 from .database import SessionLocal, engine, init_db
 from .utils.response import fail, ok
 from .webenv import routes as webenv_routes
@@ -45,6 +46,7 @@ ROUTE_TABLE = [
     ("/api/webtasks", webtasks.router),       # 迭代：Web 任务环境与爬取收录
     ("/api/webdev", webdev.router),           # v0.3：前端开发竞技场与作品专区
     ("/api/chat", chat.router),               # 迭代：多模型并行聊天
+    ("/api/auth", auth.router),               # 安全：管理员密码登录（外网部署鉴权）
 ]
 
 # WebSocket 实时预览（/ws/preview/{case_id}）
@@ -179,6 +181,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# 鉴权中间件：设置管理员密码后，所有 /api、/ws、/webenv 请求需 Bearer 令牌
+# （CORSMiddleware 是较外层，预检 OPTIONS 请求不会经过本中间件）
+app.middleware("http")(auth_middleware)
 
 for prefix, router in ROUTE_TABLE:
     app.include_router(router, prefix=prefix)

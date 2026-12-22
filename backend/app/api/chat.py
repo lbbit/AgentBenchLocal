@@ -100,6 +100,24 @@ def send_chat_message(session_id: int, payload: MessageCreate, db: Session = Dep
         return fail(str(exc))
 
 
+class ResendRequest(BaseModel):
+    turn_index: int = Field(ge=1)
+    model_config_id: int = Field(ge=1)
+
+
+@router.post("/sessions/{session_id}/resend")
+def resend_chat_message(session_id: int, payload: ResendRequest, db: Session = Depends(get_db)):
+    """重新回答：对指定轮次的指定模型删除旧回复并重新流式生成。
+
+    请求体 {turn_index, model_config_id}；返回本轮 live 快照，
+    前端随后轮询 /live 展示流式增量（与普通发送同一链路）。
+    """
+    try:
+        return ok(multi_chat.resend_message(db, session_id, payload.turn_index, payload.model_config_id))
+    except ValueError as exc:
+        return fail(str(exc))
+
+
 @router.get("/sessions/{session_id}/live")
 def get_chat_live(session_id: int):
     """当前轮实时流式状态：{turn_index, status, models: [{model_config_id, model_name,

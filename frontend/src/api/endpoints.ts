@@ -2,7 +2,7 @@
  * 类型化 API 端点函数 —— 逐一对应 SPEC 第5节全部端点。
  * 后端未实现的端点先定义好，调用失败由 client.ts 统一错误处理兜底。
  */
-import { http, type QueryParams } from "@/api/client"
+import { getStoredToken, http, type QueryParams } from "@/api/client"
 import type {
   CaseDetail,
   BatchTagPayload,
@@ -323,6 +323,31 @@ export const getSettings = (): Promise<SettingsMap> => http.get<SettingsMap>("/s
 export const updateSettings = (payload: SettingsUpdatePayload): Promise<SettingsMap> =>
   http.put<SettingsMap>("/settings", payload)
 
+/* ================= 管理员密码鉴权（外网部署保护） ================= */
+
+/** GET /api/auth/status 鉴权是否启用（= 是否已设置管理员密码） */
+export const getAuthStatus = (): Promise<{ enabled: boolean }> =>
+  http.get<{ enabled: boolean }>("/auth/status")
+
+/** POST /api/auth/login 管理员密码登录，成功返回会话令牌 */
+export const authLogin = (password: string): Promise<{ token: string }> =>
+  http.post<{ token: string }>("/auth/login", { password })
+
+/** POST /api/auth/logout 作废当前会话令牌 */
+export const authLogout = (): Promise<{ logged_out: boolean }> =>
+  http.post<{ logged_out: boolean }>("/auth/logout")
+
+/** POST /api/auth/password 设置/修改管理员密码（首次设置无需旧密码） */
+export const setAdminPassword = (password: string, currentPassword?: string): Promise<{ enabled: boolean }> =>
+  http.post<{ enabled: boolean }>("/auth/password", {
+    password,
+    current_password: currentPassword ?? null,
+  })
+
+/** DELETE /api/auth/password 清除密码（回到本地免鉴权模式） */
+export const clearAdminPassword = (): Promise<{ enabled: boolean }> =>
+  http.del<{ enabled: boolean }>("/auth/password")
+
 /* ========================= Web Agent 评测体系（v0.2 新增） ========================= */
 
 /** GET /api/cases/{id}/diagnostics 用例诊断三分区（任务结果/判分依据/系统日志） */
@@ -337,9 +362,13 @@ export const listCaseFrames = (caseId: number): Promise<FrameManifestItem[]> =>
 export const caseFrameImageUrl = (caseId: number, filename: string): string =>
   `/api/cases/${caseId}/frames/image/${encodeURIComponent(filename)}`
 
-/** WS /ws/preview/{caseId} 实时预览推流地址（原生 WebSocket 使用） */
-export const previewWsUrl = (caseId: number): string =>
-  `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/preview/${caseId}`
+/** WS /ws/preview/{caseId} 实时预览推流地址（原生 WebSocket 使用）。
+ * 鉴权启用时原生 WS 无法自定义请求头，令牌通过 ?token= 查询参数传递。 */
+export const previewWsUrl = (caseId: number): string => {
+  const base = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/preview/${caseId}`
+  const token = getStoredToken()
+  return token ? `${base}?token=${encodeURIComponent(token)}` : base
+}
 
 /** POST /api/ai/chat AI 助手对话（Function Calling 驱动平台能力，同步返回完整回复） */
 export const aiChat = (messages: AiChatMessage[], context?: Record<string, unknown>): Promise<AiChatResult> =>
@@ -438,6 +467,17 @@ export const deleteChatSession = (id: number): Promise<void> => http.del<void>(`
 export const sendChatMessage = (id: number, content: string, params?: Record<string, unknown>): Promise<ChatSendResult> =>
   http.post<ChatSendResult>(`/chat/sessions/${id}/messages`, { content, params })
 
+
+/** POST /api/chat/sessions/{id}/resend 重新回答：删除旧回复并重新流式生成 */
+export const resendChatMessage = (
+  id: number,
+  turnIndex: number,
+  modelConfigId: number
+): Promise<ChatSendResult> =>
+  http.post<ChatSendResult>(`/chat/sessions/${id}/resend`, {
+    turn_index: turnIndex,
+    model_config_id: modelConfigId,
+  })
 
 /** GET /api/chat/sessions/{id}/live ???????????? null? */
 export const getChatLive = (id: number): Promise<ChatLiveState | null> =>

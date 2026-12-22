@@ -14,6 +14,7 @@ import {
   ChevronRight,
   Loader2,
   MessageSquarePlus,
+  RotateCcw,
   Send,
   SlidersHorizontal,
   Trash2,
@@ -29,6 +30,7 @@ import {
   getChatSession,
   listChatSessions,
   listModels,
+  resendChatMessage,
   sendChatMessage,
   updateChatSession,
 } from "@/api/endpoints"
@@ -243,9 +245,29 @@ function ReasoningBlock({ text, streaming }: { text: string; streaming?: boolean
 }
 
 /** 一条消息气泡（user / assistant），含思考过程折叠块；助手消息用 Markdown 渲染。
- * memo 化：流式轮询更新 live 时，历史消息不重渲染（mermaid / iframe 不闪）。 */
-const MessageBubble = memo(function MessageBubble({ message }: { message: ChatMessage }) {
+ * memo 化：流式轮询更新 live 时，历史消息不重渲染（mermaid / iframe 不闪）。
+ * onResend：重新回答回调；user 气泡传 "all"（该轮全部模型重发），
+ * assistant 气泡传对应 model_config_id（单模型重答）。 */
+const MessageBubble = memo(function MessageBubble({
+  message,
+  onResend,
+  resendDisabled,
+}: {
+  message: ChatMessage
+  onResend?: (turnIndex: number, target: number | "all") => void
+  resendDisabled?: boolean
+}) {
   const isUser = message.role === "user"
+  // user 气泡的重发按钮：把该轮 user 消息重新发给全部模型（modelConfigId 传 "all"）
+  const canResend = Boolean(onResend) && !resendDisabled
+  const handleResend = () => {
+    if (!onResend) return
+    if (isUser) {
+      onResend(message.turn_index, "all")
+    } else if (message.model_config_id) {
+      onResend(message.turn_index, message.model_config_id)
+    }
+  }
   return (
     <div className={cn("flex flex-col gap-1", isUser ? "items-end" : "items-start")}>
       <div
@@ -273,6 +295,22 @@ const MessageBubble = memo(function MessageBubble({ message }: { message: ChatMe
         {!isUser && message.completion_tokens != null && <span>{message.completion_tokens} tok</span>}
         {!isUser && !message.error && (
           <CopyButton text={message.content || ""} label="复制原文" />
+        )}
+        {canResend && (
+          <button
+            type="button"
+            onClick={handleResend}
+            className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 transition-colors hover:bg-accent hover:text-foreground"
+            title={
+              isUser
+                ? "重新发送这条消息（所有模型将重新回答）"
+                : "对本条回复重新生成（删除旧回复，用同样的上下文重新回答）"
+            }
+            aria-label="重新回答"
+          >
+            <RotateCcw className="h-3 w-3" aria-hidden="true" />
+            重新回答
+          </button>
         )}
       </div>
     </div>
@@ -332,11 +370,16 @@ function ChatColumn({
   items,
   liveEntry,
   pendingUser,
+  onResend,
+  resendDisabled,
 }: {
   model: ModelConfig
   items: ChatMessage[]
   liveEntry?: ChatLiveModel
   pendingUser: string | null
+  /** 重新回答：助手气泡触发 (turnIndex, 该模型 id)；user 气泡触发该轮全部模型重发 */
+  onResend?: (turnIndex: number, target: number | "all") => void
+  resendDisabled?: boolean
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   /** 内容包裹层（ResizeObserver 观察其高度变化：mermaid 图片等异步撑高也能跟到底） */
@@ -414,7 +457,18 @@ function ChatColumn({
               <p className="text-xs text-muted-foreground">还没有消息，发送第一条提问开始吧。</p>
             ) : (
               <>
-                {items.map(msg => <MessageBubble key={msg.id} message={msg} />)}
+                {items.map(msg => (
+                  <MessageBubble
+                    key={msg.id}
+                    message={msg}
+                    onResend={
+                      onResend
+                        ? (turnIndex, modelConfigId) => onResend(turnIndex, modelConfigId)
+                        : undefined
+                    }
+                    resendDisabled={resendDisabled}
+                  />
+                ))}
                 {pendingUser && (
                   <div className="flex flex-col items-end">
                     <div className="max-w-[95%] whitespace-pre-wrap break-words rounded-lg bg-primary px-3 py-2 text-sm leading-relaxed text-primary-foreground">
@@ -604,6 +658,40 @@ export default function MultiChatPage() {
     } catch {
       setInput(content)
       setPendingUser(null)
+    } finally {
+      setSending(false)
+    }
+  }
+
+  /** 重新回答：助手气泡 → 单模型重答；user 气泡 → 该轮全部模型重发（"all"） */
+  const handleResend = async (turnIndex: number, modelConfigId: number | "all") => {
+    if (activeId == null || liveRunning || sending) return
+    setSending(true)
+    try {
+      if (modelConfigId === "all") {
+        // 该轮全部模型重发：逐个触发重答（后端各自删除旧回复并重新生成）
+        for (const modelId of detail?.model_ids ?? []) {
+          await resendChatMessage(activeId, turnIndex, modelId)
+        }
+        // 等待最后一个模型的 live 完成
+        const deadline = Date.now() + 5 * 60 * 1000
+        for (;;) {
+          const state = await getChatLive(activeId)
+          if (!state || state.status === "done") break
+          setLive(prev => mergeLiveState(prev, state))
+          if (Date.now() >= deadline) break
+          await new Promise(resolve => window.setTimeout(resolve, 500))
+        }
+        setLive(null)
+      } else {
+        await resendChatMessage(activeId, turnIndex, modelConfigId)
+        const resp = await getChatLive(activeId)
+        if (resp) setLive(resp)
+      }
+      await loadDetail(activeId)
+      await loadSessions()
+    } catch {
+      // interceptor toast
     } finally {
       setSending(false)
     }
@@ -903,6 +991,8 @@ export default function MultiChatPage() {
                         items={items}
                         liveEntry={liveEntry}
                         pendingUser={pendingUser}
+                        onResend={handleResend}
+                        resendDisabled={sending || liveRunning}
                       />
                     )
                   })}

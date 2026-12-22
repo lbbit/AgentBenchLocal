@@ -5,17 +5,21 @@
  * GET /api/settings 回填 → 修改 → PUT 保存（成功 toast，后端热生效）。
  * 只读信息卡：数据目录 / 数据库路径（由数据目录推导）/ 版本（GET /api/health）。
  */
-import { Bot, Database, FolderOpen, Loader2, Save, ServerOff, SlidersHorizontal, Tag } from "lucide-react"
+import { Bot, Database, FolderOpen, KeyRound, Loader2, Save, ServerOff, ShieldCheck, SlidersHorizontal, Tag } from "lucide-react"
 import { useCallback, useEffect, useState } from "react"
 
 import {
+  clearAdminPassword,
+  getAuthStatus,
   getHealth,
   getMasterConfig,
   getSettings,
   listModels,
+  setAdminPassword,
   updateMasterConfig,
   updateSettings,
 } from "@/api/endpoints"
+import { useLogout } from "@/components/auth/LoginGate"
 import type { HealthInfo, MasterConfig, ModelConfig, SettingsMap } from "@/api/types"
 import { PageHeader } from "@/components/layout/PageHeader"
 import { EmptyStateCard } from "@/components/shared/display"
@@ -85,6 +89,82 @@ export default function SettingsPage() {
   const [masterModelId, setMasterModelId] = useState<string>(MASTER_NONE)
   const [selfHeal, setSelfHeal] = useState(false)
   const [savingMaster, setSavingMaster] = useState(false)
+
+  /* ---- 管理员密码（外网部署鉴权） ---- */
+  const logout = useLogout()
+  const [authEnabled, setAuthEnabled] = useState(false)
+  const [newPassword, setNewPassword] = useState("")
+  const [confirmPassword, setConfirmPassword] = useState("")
+  const [currentPassword, setCurrentPassword] = useState("")
+  const [savingPassword, setSavingPassword] = useState(false)
+
+  const loadAuthStatus = useCallback(async () => {
+    try {
+      const status = await getAuthStatus()
+      setAuthEnabled(status.enabled)
+    } catch {
+      // 失败静默（后端不可达时整页已有错误提示）
+    }
+  }, [])
+
+  useEffect(() => {
+    void loadAuthStatus()
+  }, [loadAuthStatus])
+
+  /** 保存密码：客户端校验 → POST /api/auth/password */
+  const handleSavePassword = async () => {
+    if (savingPassword) return
+    const text = newPassword.trim()
+    if (text.length < 6) {
+      toast({ variant: "destructive", title: "密码至少 6 位" })
+      return
+    }
+    if (text !== confirmPassword.trim()) {
+      toast({ variant: "destructive", title: "两次输入的密码不一致" })
+      return
+    }
+    if (authEnabled && currentPassword.trim() === "") {
+      toast({ variant: "destructive", title: "修改密码需要先输入当前密码" })
+      return
+    }
+    setSavingPassword(true)
+    try {
+      await setAdminPassword(text, authEnabled ? currentPassword.trim() : undefined)
+      toast({
+        title: authEnabled ? "密码已修改" : "密码已设置",
+        description: "全部会话已失效，请用新密码重新登录。",
+      })
+      setNewPassword("")
+      setConfirmPassword("")
+      setCurrentPassword("")
+      setAuthEnabled(true)
+      // 密码变更后旧令牌已被后端作废 → 直接进入登录态
+      logout()
+    } catch {
+      // 失败已由 client.ts 统一 toast
+    } finally {
+      setSavingPassword(false)
+    }
+  }
+
+  /** 关闭密码保护（回到本地免鉴权模式） */
+  const handleDisableAuth = async () => {
+    if (savingPassword) return
+    if (!window.confirm("确定关闭密码保护吗？关闭后任何能访问该地址的人都可以操作平台。")) return
+    setSavingPassword(true)
+    try {
+      await clearAdminPassword()
+      toast({ title: "密码保护已关闭", description: "服务回到本地免鉴权模式。" })
+      setAuthEnabled(false)
+      setNewPassword("")
+      setConfirmPassword("")
+      setCurrentPassword("")
+    } catch {
+      // 失败已由 client.ts 统一 toast
+    } finally {
+      setSavingPassword(false)
+    }
+  }
 
   const loadMasterConfig = useCallback(async () => {
     try {
@@ -342,6 +422,95 @@ export default function SettingsPage() {
               保存 AI 配置
             </Button>
           </div>
+        </CardContent>
+      </Card>
+
+      {/* 管理员密码（外网部署鉴权） */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+            管理员密码（外网部署保护）
+          </CardTitle>
+          <CardDescription>
+            部署到公网服务器时，设置管理员密码后所有接口需要登录才能访问；
+            本地使用可不设置（不设置 = 免鉴权，与旧行为一致）。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="flex items-center gap-2 rounded-md border border-dashed px-3 py-2 text-xs text-muted-foreground">
+            <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            当前状态：
+            <span className={authEnabled ? "font-medium text-emerald-600 dark:text-emerald-400" : "font-medium"}>
+              {authEnabled ? "已启用密码保护" : "未设置（免鉴权模式）"}
+            </span>
+          </div>
+
+          {authEnabled && (
+            <div className="space-y-2">
+              <Label htmlFor="auth-current">当前密码</Label>
+              <Input
+                id="auth-current"
+                type="password"
+                value={currentPassword}
+                onChange={event => setCurrentPassword(event.target.value)}
+                placeholder="修改密码需验证当前密码"
+                className="max-w-sm"
+                autoComplete="current-password"
+              />
+            </div>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-2">
+              <Label htmlFor="auth-new">{authEnabled ? "新密码" : "设置密码"}</Label>
+              <Input
+                id="auth-new"
+                type="password"
+                value={newPassword}
+                onChange={event => setNewPassword(event.target.value)}
+                placeholder="至少 6 位"
+                className="max-w-sm"
+                autoComplete="new-password"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="auth-confirm">确认新密码</Label>
+              <Input
+                id="auth-confirm"
+                type="password"
+                value={confirmPassword}
+                onChange={event => setConfirmPassword(event.target.value)}
+                placeholder="再次输入"
+                className="max-w-sm"
+                autoComplete="new-password"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between border-t pt-4">
+            {authEnabled ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-destructive"
+                onClick={() => void handleDisableAuth()}
+                disabled={savingPassword}
+              >
+                关闭密码保护
+              </Button>
+            ) : (
+              <span />
+            )}
+            <Button onClick={() => void handleSavePassword()} disabled={savingPassword || newPassword.trim() === ""}>
+              {savingPassword ? <Loader2 className="animate-spin" aria-hidden="true" /> : <KeyRound aria-hidden="true" />}
+              {authEnabled ? "修改密码" : "设置密码并启用"}
+            </Button>
+          </div>
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            密码哈希存储在本地数据库，明文不留存；登录失败 5 次将锁定该 IP 约 10 分钟；
+            修改密码后所有已登录会话立即失效。
+          </p>
         </CardContent>
       </Card>
 

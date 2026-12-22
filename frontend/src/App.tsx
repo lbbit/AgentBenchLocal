@@ -2,6 +2,7 @@ import { Loader2 } from "lucide-react"
 import { lazy, Suspense } from "react"
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom"
 
+import LoginGate from "@/components/auth/LoginGate"
 import { AppLayout } from "@/components/layout/AppLayout"
 import { Toaster } from "@/components/ui/toaster"
 import { TooltipProvider } from "@/components/ui/tooltip"
@@ -44,20 +45,23 @@ export default function App() {
       <BrowserRouter>
         <Suspense fallback={<RouteFallback />}>
           <Routes>
-            <Route element={<AppLayout />}>
-              <Route path="/" element={<Navigate to="/dashboard" replace />} />
-              <Route path="/dashboard" element={<DashboardPage />} />
-              <Route path="/models" element={<ModelsPage />} />
-              <Route path="/questions" element={<QuestionBankPage />} />
-              <Route path="/tasks" element={<TaskListPage />} />
-              <Route path="/tasks/new" element={<TaskCreatePage />} />
-              <Route path="/tasks/:id" element={<TaskDetailPage />} />
-              <Route path="/live-compare" element={<LiveComparePage />} />
-              <Route path="/webdev" element={<WebDevArenaPage />} />
-              <Route path="/chat" element={<MultiChatPage />} />
-              <Route path="/reports" element={<ReportsPage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              <Route path="*" element={<Navigate to="/dashboard" replace />} />
+            {/* LoginGate 为根守卫：鉴权启用时显示登录页，未启用直接渲染子路由 */}
+            <Route element={<LoginGate />}>
+              <Route element={<AppLayout />}>
+                <Route path="/" element={<Navigate to="/dashboard" replace />} />
+                <Route path="/dashboard" element={<DashboardPage />} />
+                <Route path="/models" element={<ModelsPage />} />
+                <Route path="/questions" element={<QuestionBankPage />} />
+                <Route path="/tasks" element={<TaskListPage />} />
+                <Route path="/tasks/new" element={<TaskCreatePage />} />
+                <Route path="/tasks/:id" element={<TaskDetailPage />} />
+                <Route path="/live-compare" element={<LiveComparePage />} />
+                <Route path="/webdev" element={<WebDevArenaPage />} />
+                <Route path="/chat" element={<MultiChatPage />} />
+                <Route path="/reports" element={<ReportsPage />} />
+                <Route path="/settings" element={<SettingsPage />} />
+                <Route path="*" element={<Navigate to="/dashboard" replace />} />
+              </Route>
             </Route>
           </Routes>
         </Suspense>

@@ -2,13 +2,50 @@
  * fetch 封装 —— 统一处理 SPEC 第5节响应契约：
  * 1. 自动解包 {code, message, data}，code != 0 时抛出 ApiError 并 toast 提示；
  * 2. 网络失败 / HTTP 非 200（路由级 404、代理不通）同样兜底 toast；
- * 3. 提供 get/post/put/del 泛型方法与文件下载（blob）方法。
+ * 3. 提供get/post/put/del 泛型方法与文件下载（blob）方法；
+ * 4. 鉴权令牌自动附带（localStorage 中的 admin_token）与 401 统一处理。
  */
 import type { ApiResponse } from "@/api/types"
 import { toast } from "@/components/ui/use-toast"
 
 /** API 前缀：开发环境由 vite 代理转发到 http://127.0.0.1:8000 */
 const API_BASE = "/api"
+
+/** 会话令牌的 localStorage 键 */
+const TOKEN_STORAGE_KEY = "agentbench_admin_token"
+
+/** 读取/写入/清除会话令牌（鉴权启用后登录成功时写入） */
+export function getStoredToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY)
+  } catch {
+    return null
+  }
+}
+
+export function setStoredToken(token: string): void {
+  try {
+    localStorage.setItem(TOKEN_STORAGE_KEY, token)
+  } catch {
+    // 隐私模式等场景 localStorage 不可用：忽略（本次会话内需重新登录）
+  }
+}
+
+export function clearStoredToken(): void {
+  try {
+    localStorage.removeItem(TOKEN_STORAGE_KEY)
+  } catch {
+    // ignore
+  }
+}
+
+/** 401 未授权监听器：登录页组件注册后收到 401 时可弹出登录界面 */
+type UnauthorizedHandler = () => void
+let unauthorizedHandler: UnauthorizedHandler | null = null
+
+export function onUnauthorized(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler
+}
 
 /** 业务/网络错误：统一携带 code，便于调用方按需细分处理 */
 export class ApiError extends Error {
@@ -76,12 +113,25 @@ async function request<T>(path: string, init: RequestInit = {}, params?: QueryPa
     if (typeof init.body === "string") {
       headers.set("Content-Type", "application/json")
     }
+    // 鉴权令牌自动附带（存在即带，后端鉴权关闭时忽略该头）
+    const token = getStoredToken()
+    if (token) {
+      headers.set("Authorization", `Bearer ${token}`)
+    }
     res = await fetch(buildUrl(path, params), { ...init, headers })
   } catch (err) {
     // 网络层失败：后端未启动、代理不通等
     const message = err instanceof Error ? err.message : "网络异常"
     notifyError(`无法连接后端服务：${message}`)
     throw new ApiError(`无法连接后端服务：${message}`)
+  }
+
+  if (res.status === 401) {
+    // 鉴权启用且令牌缺失/过期：清掉本地令牌并通知监听者（登录页弹出）
+    clearStoredToken()
+    unauthorizedHandler?.()
+    const err = await parseErrorEnvelope(res)
+    throw new ApiError(err.message, 401)
   }
 
   if (!res.ok) {
@@ -135,11 +185,23 @@ function del<T>(path: string, params?: QueryParams): Promise<T> {
 async function download(path: string, params?: QueryParams): Promise<Blob> {
   let res: Response
   try {
-    res = await fetch(buildUrl(path, params))
+    const headers = new Headers()
+    const token = getStoredToken()
+    if (token) {
+      headers.set("Authorization", `Bearer ${token}`)
+    }
+    res = await fetch(buildUrl(path, params), { headers })
   } catch (err) {
     const message = err instanceof Error ? err.message : "网络异常"
     notifyError(`无法连接后端服务：${message}`)
     throw new ApiError(`无法连接后端服务：${message}`)
+  }
+
+  if (res.status === 401) {
+    clearStoredToken()
+    unauthorizedHandler?.()
+    const err = await parseErrorEnvelope(res)
+    throw new ApiError(err.message, 401)
   }
 
   if (!res.ok) {
