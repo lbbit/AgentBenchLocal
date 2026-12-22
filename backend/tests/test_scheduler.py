@@ -283,7 +283,8 @@ def test_retry_then_success(sched, monkeypatch):
     case = read_db(lambda d: d.get(CaseRun, case_id))
     assert case.attempt == 2
     assert attempts["n"] == 3
-    assert read_db(lambda d: d.get(EvalTask, task_id).status) == "completed"
+    # 任务收尾与用例成功分属两个事务，终态断言需等待（与 test_retry_exhausted 同款写法）
+    assert wait_until(lambda: read_db(lambda d: d.get(EvalTask, task_id).status == "completed"))
 
 
 def test_retry_exhausted_marks_failed(sched, monkeypatch):
