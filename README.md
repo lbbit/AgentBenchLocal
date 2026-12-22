@@ -145,7 +145,7 @@ agentbench-local/
 ## 📊 内置数据集
 
 | 数据集 | 分类 | 规模 | 判分方式 |
-|---|---|
+|---|---|---|---|
 | HumanEval | 代码 | 164 题 | 单元测试执行 |
 | MBPP | 代码 | 974 题 | 单元测试执行 |
 | GSM8K | 推理 | 500 题 | 数值精确匹配 |
@@ -165,7 +165,7 @@ agentbench-local/
 阶段6 优化量化（详见 [docs/phase6-backend-report.md](docs/phase6-backend-report.md)）：
 
 | 指标 | 优化前 | 优化后 | 提升 |
-|---|---|
+|---|---|---|---|
 | scores 按模型聚合查询 | — | — | **8.2x** |
 | 任务进度计数 | — | — | **5.3x** |
 | dashboard 每请求 SQL | 9 条 | 4 条 | HTTP 19ms → 8ms |

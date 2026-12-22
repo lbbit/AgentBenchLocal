@@ -49,6 +49,7 @@ import type {
   FrameManifestItem,
   AiChatMessage,
   AiChatResult,
+  AiRunState,
   AiOnboarding,
   MasterConfig,
   WebEnvironment,
@@ -340,9 +341,21 @@ export const caseFrameImageUrl = (caseId: number, filename: string): string =>
 export const previewWsUrl = (caseId: number): string =>
   `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws/preview/${caseId}`
 
-/** POST /api/ai/chat AI 助手对话（Function Calling 驱动平台能力） */
+/** POST /api/ai/chat AI 助手对话（Function Calling 驱动平台能力，同步返回完整回复） */
 export const aiChat = (messages: AiChatMessage[], context?: Record<string, unknown>): Promise<AiChatResult> =>
   http.post<AiChatResult>("/ai/chat", { messages, context: context ?? null })
+
+/** POST /api/ai/chat/stream 发起流式对话：立刻返回 request_id，随后轮询状态 */
+export const aiChatStream = (
+  messages: AiChatMessage[],
+  context: Record<string, unknown> | undefined,
+  requestId: string
+): Promise<AiRunState> =>
+  http.post<AiRunState>("/ai/chat/stream", { messages, context: context ?? null, request_id: requestId })
+
+/** GET /api/ai/chat/stream/{request_id} 轮询 AI 助手流式状态 */
+export const getAiChatStream = (requestId: string): Promise<AiRunState> =>
+  http.get<AiRunState>(`/ai/chat/stream/${requestId}`)
 
 /** GET /api/ai/onboarding 新用户引导状态 */
 export const getAiOnboarding = (): Promise<AiOnboarding> => http.get<AiOnboarding>("/ai/onboarding")

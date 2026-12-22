@@ -192,6 +192,28 @@ def _build_client(model_cfg: Any) -> OpenAI:
     )
 
 
+def _extract_reasoning(obj: Any) -> Optional[str]:
+    """提取「思考过程」文本，兼容多种网关字段命名。
+
+    主流网关字段名不统一：DeepSeek/vLLM 用 reasoning_content，
+    GLM(mysteps)/部分中转用 reasoning。openai SDK 对未声明字段会放进
+    model_extra，必须一并检查，否则拿不到值。
+    """
+    if obj is None:
+        return None
+    for name in ("reasoning_content", "reasoning"):
+        value = getattr(obj, name, None)
+        if value:
+            return value
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, dict):
+        for name in ("reasoning_content", "reasoning"):
+            value = extra.get(name)
+            if value:
+                return value
+    return None
+
+
 def _normalize_response(resp: Any) -> dict:
     """把 openai 响应归一化为统一结构（SPEC 6.2）。"""
     choice = resp.choices[0] if getattr(resp, "choices", None) else None
@@ -209,8 +231,8 @@ def _normalize_response(resp: Any) -> dict:
         ]
 
     usage = getattr(resp, "usage", None)
-    # 思考型网关把推理过程放在 message.reasoning_content（与正文分开）
-    reasoning = getattr(message, "reasoning_content", None) if message is not None else None
+    # 思考型网关把推理过程放在 message.reasoning_content / reasoning（与正文分开）
+    reasoning = _extract_reasoning(message)
     return {
         "content": message.content if message is not None else None,
         "reasoning": reasoning or None,
@@ -261,8 +283,8 @@ def _consume_stream(stream: Any, on_delta: Optional[Callable[[str, str], None]] 
         delta = getattr(choice, "delta", None)
         if delta is None:
             continue
-        # 思考型网关会把推理过程放在 delta.reasoning_content（与正文分开）
-        reasoning = getattr(delta, "reasoning_content", None)
+        # 思考型网关会把推理过程放在 delta.reasoning_content 或 delta.reasoning
+        reasoning = _extract_reasoning(delta)
         if reasoning:
             reasoning_parts.append(reasoning)
             _emit(reasoning, "reasoning")

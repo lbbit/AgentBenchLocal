@@ -19,7 +19,7 @@ import {
   Trash2,
   Users,
 } from "lucide-react"
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 
 import {
   createChatSession,
@@ -42,7 +42,7 @@ import type {
   ModelConfig,
 } from "@/api/types"
 import { PageHeader } from "@/components/layout/PageHeader"
-import { MarkdownView } from "@/components/chat/MarkdownView"
+import { CopyButton, MarkdownView } from "@/components/chat/MarkdownView"
 import { EmptyStateCard } from "@/components/shared/display"
 import { REASONING_EFFORT_OPTIONS } from "@/components/shared/reasoningEffort"
 import { Badge } from "@/components/ui/badge"
@@ -137,6 +137,71 @@ function ModelMultiSelect({
   )
 }
 
+/**
+ * 合并两份 live 状态：逐个字段比较，未变化的模型条目复用上一次的对象引用。
+ *
+ * 轮询每 400ms 返回全新对象；若直接 setLive，已输出完成的列也会因为
+ * `entry` 引用变化而整列重渲染（mermaid / iframe 随之闪烁）。
+ * 复用引用后 React.memo 能真正跳过这些列。
+ */
+function mergeLiveState(prev: ChatLiveState | null, next: ChatLiveState | null): ChatLiveState | null {
+  if (!next) return next
+  if (!prev || prev.status !== next.status || prev.turn_index !== next.turn_index) return next
+  const prevById = new Map(prev.models.map(m => [m.model_config_id, m]))
+  let changed = prev.models.length !== next.models.length
+  const models = next.models.map(entry => {
+    const old = prevById.get(entry.model_config_id)
+    if (!old) {
+      changed = true
+      return entry
+    }
+    const same =
+      old.content === entry.content &&
+      old.reasoning === entry.reasoning &&
+      old.status === entry.status &&
+      (old.error ?? null) === (entry.error ?? null) &&
+      (old.duration_ms ?? null) === (entry.duration_ms ?? null) &&
+      (old.completion_tokens ?? null) === (entry.completion_tokens ?? null) &&
+      (old.first_token_ms ?? null) === (entry.first_token_ms ?? null) &&
+      (old.elapsed_ms ?? null) === (entry.elapsed_ms ?? null) &&
+      (old.model_name ?? null) === (entry.model_name ?? null)
+    if (same) return old
+    changed = true
+    return entry
+  })
+  return changed ? { ...next, models } : prev
+}
+
+/** 估算 token 数（中文按 1 字 1 token、其它按 4 字符 1 token 的启发式） */
+function estimateTokens(text: string): number {
+  let cjk = 0
+  let other = 0
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0
+    if (code >= 0x2e80 && code <= 0xffef) cjk += 1
+    else other += 1
+  }
+  return cjk + other / 4
+}
+
+/** 生成速度文本：流式期间按「首字后已用时」估算，完成后按实际 token / 总耗时 */
+function speedText(entry: ChatLiveModel): string | null {
+  const running = entry.status === "pending" || entry.status === "streaming"
+  if (running) {
+    const elapsed = entry.elapsed_ms
+    if (elapsed == null || entry.first_token_ms == null) return null
+    const genMs = elapsed - entry.first_token_ms
+    if (genMs < 200) return null
+    const tokens = estimateTokens((entry.content || "") + (entry.reasoning || ""))
+    if (tokens <= 0) return null
+    return `≈ ${(tokens / (genMs / 1000)).toFixed(1)} tok/s`
+  }
+  if (entry.duration_ms && entry.completion_tokens) {
+    return `${(entry.completion_tokens / (entry.duration_ms / 1000)).toFixed(1)} tok/s`
+  }
+  return null
+}
+
 /** 思考过程块：默认折叠（折叠时展示最新一段），点击展开/折叠（类似常见 AI 聊天工具） */
 function ReasoningBlock({ text, streaming }: { text: string; streaming?: boolean }) {
   const [open, setOpen] = useState(false)
@@ -177,8 +242,9 @@ function ReasoningBlock({ text, streaming }: { text: string; streaming?: boolean
   )
 }
 
-/** 一条消息气泡（user / assistant），含思考过程折叠块；助手消息用 Markdown 渲染 */
-function MessageBubble({ message }: { message: ChatMessage }) {
+/** 一条消息气泡（user / assistant），含思考过程折叠块；助手消息用 Markdown 渲染。
+ * memo 化：流式轮询更新 live 时，历史消息不重渲染（mermaid / iframe 不闪）。 */
+const MessageBubble = memo(function MessageBubble({ message }: { message: ChatMessage }) {
   const isUser = message.role === "user"
   return (
     <div className={cn("flex flex-col gap-1", isUser ? "items-end" : "items-start")}>
@@ -205,16 +271,20 @@ function MessageBubble({ message }: { message: ChatMessage }) {
         {!isUser && message.model_name && <span>{message.model_name}</span>}
         {!isUser && message.duration_ms != null && <span>{(message.duration_ms / 1000).toFixed(1)}s</span>}
         {!isUser && message.completion_tokens != null && <span>{message.completion_tokens} tok</span>}
+        {!isUser && !message.error && (
+          <CopyButton text={message.content || ""} label="复制原文" />
+        )}
       </div>
     </div>
   )
-}
+})
 
 /** 流式回复气泡：内容/思考过程实时增量渲染（未落库的当轮临时消息） */
-function LiveBubble({ entry }: { entry: ChatLiveModel }) {
+const LiveBubble = memo(function LiveBubble({ entry }: { entry: ChatLiveModel }) {
   const running = entry.status === "pending" || entry.status === "streaming"
   const hasContent = Boolean(entry.content)
   const hasReasoning = Boolean(entry.reasoning)
+  const speed = speedText(entry)
   return (
     <div className="flex flex-col gap-1 items-start">
       <div
@@ -228,7 +298,7 @@ function LiveBubble({ entry }: { entry: ChatLiveModel }) {
           <span>调用失败：{entry.error}</span>
         ) : hasContent ? (
           <div>
-            <MarkdownView content={entry.content} />
+            <MarkdownView content={entry.content} streaming={running} />
             {running && (
               <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-foreground/70 align-baseline" aria-hidden="true" />
             )}
@@ -244,12 +314,14 @@ function LiveBubble({ entry }: { entry: ChatLiveModel }) {
       </div>
       <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
         {entry.model_name && <span>{entry.model_name}</span>}
+        {speed && <span>{speed}</span>}
         {entry.duration_ms != null && <span>{(entry.duration_ms / 1000).toFixed(1)}s</span>}
         {entry.completion_tokens != null && <span>{entry.completion_tokens} tok</span>}
+        {hasContent && <CopyButton text={entry.content} label="复制原文" />}
       </div>
     </div>
   )
-}
+})
 
 /**
  * 单个模型的对话列：独立滚动容器 + 新内容输出时自动滚到最下方
@@ -546,7 +618,7 @@ export default function MultiChatPage() {
       try {
         const state = await getChatLive(activeId)
         if (cancelled) return
-        if (state) setLive(state)
+        if (state) setLive(prev => mergeLiveState(prev, state))
         if (!state || state.status === "done") {
           // 收尾：加载详情（落库消息）+ 清 live
           await loadDetail(activeId)

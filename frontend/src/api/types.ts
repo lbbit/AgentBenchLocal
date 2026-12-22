@@ -442,7 +442,40 @@ export interface AiChatMessage {
 /** POST /api/ai/chat 响应：reply 为最终回复，tool_trace 为工具调用留痕 */
 export interface AiChatResult {
   reply: string
+  /** 主控模型思考过程（思考型网关返回，可能为 null） */
+  reasoning?: string | null
   tool_trace: Array<Record<string, unknown>>
+}
+
+/** 流式状态里的一条「正在做什么」活动记录 */
+export interface AiRunActivity {
+  phase: "round" | "tool_start" | "tool_end"
+  round?: number
+  name?: string | null
+  arguments?: Record<string, unknown> | null
+  ok?: boolean | null
+}
+
+/** POST /api/ai/chat/stream 与 GET /api/ai/chat/stream/{request_id} 返回的实时状态 */
+export interface AiRunState {
+  request_id: string
+  /** running | done | error */
+  status: string
+  /** 当前轮正文增量（工具循环新一轮会重置） */
+  content: string
+  /** 思考过程增量 */
+  reasoning: string
+  /** 当前工具循环轮次（从 1 开始） */
+  round: number
+  /** 「正在做什么」活动记录（按时间顺序） */
+  activity: AiRunActivity[]
+  /** 已完成的工具调用留痕 */
+  tool_trace: Array<Record<string, unknown>>
+  /** 最终回复（status=done 后可用） */
+  reply?: string | null
+  error?: string | null
+  started_at?: string | null
+  finished_at?: string | null
 }
 
 /* ========================= 前端开发竞技场（web_dev） ========================= */
@@ -979,6 +1012,10 @@ export interface ChatLiveModel {
   error?: string | null
   duration_ms?: number | null
   completion_tokens?: number | null
+  /** 首个增量到达耗时（相对本轮开始，毫秒）—— 用于计算实时生成速度 */
+  first_token_ms?: number | null
+  /** 最后一个增量到达耗时（相对本轮开始，毫秒） */
+  elapsed_ms?: number | null
 }
 
 /** ??????????????? */

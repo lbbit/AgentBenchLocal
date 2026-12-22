@@ -21,7 +21,8 @@ import hashlib
 import json
 import logging
 import re
-from typing import List, Optional
+import threading
+from typing import Callable, List, Optional
 
 from sqlalchemy import func, or_
 
@@ -42,17 +43,20 @@ SYSTEM_PROMPT_TEMPLATE = """你是「AgentBench Local」本地大模型评测平
 {context}
 
 ## 你的能力（通过工具调用）
-- 创建评测任务：确认模型名后调用 create_eval_task（模型名必须来自 list_models 的结果，不要编造）
-- 解析报告：调用 get_task_report 后用中文总结各模型优缺点与调参建议
-- 管理题库：search_questions 检索 / crawl_webtasks 爬取收录 / generate_webtasks 生成自定义 Web 任务
-- 故障自愈：任务失败时先 get_task_report 看失败分布，再 retry_failed_cases 重置失败用例
-- 主观评分：score_case_subjectively 对单个用例的执行过程打主观分
+- 模型：list_models 查看已配置模型
+- 任务：create_eval_task 创建并启动评测任务；list_tasks 看进度；start_task 启动；pause_task/resume_task 暂停恢复；retry_failed_cases 重置失败用例
+- 打分与报告：score_task 自动打分（客观+裁判）；get_task_report 按模型汇总成功率/得分/耗时/token；score_case_subjectively 单个用例主观评分；get_case_steps 查看步骤链路
+- 题库：search_questions 检索；list_datasets 看公开数据集目录；download_dataset 下载入库；crawl_webtasks 爬取 Web 任务；generate_webtasks 生成 Web 任务
+- 系统：get_settings / update_settings 读取与修改并发/资源阈值/裁判/自愈开关
+- 多模型聊天：list_chat_sessions 查看历史并行聊天会话
 
 ## 行为准则
 1. 需要数据时先调工具查询，不要凭空编造任务 ID、模型名或数字；
 2. 创建任务前若用户没说清模型/题库，先调 list_models / search_questions 确认再执行；用户点名具体题目（如"雨夜便利店"）时，create_eval_task 必须传 question_keyword=该题名关键词，确保选中的就是用户要的那道题；
-3. 回复用简体中文，简洁、结构化（要点式），给出可执行的下一步建议；
-4. 报告解读要具体：引用成功率、得分、耗时、token 等数字，指出强弱项与改进建议。
+3. 支持的全部评测类别：code（HumanEval/MBPP）、reasoning（GSM8K/MATH）、knowledge（MMLU）、agent（ToolBench/AgentBench）、safety（安全拒答）、web_agent（浏览器任务）、web_dev（前端开发）；创建任务时 category 用这些值；
+4. 前端开发类（web_dev）任务需要较大 max_steps（建议 24-64）与 max_rounds（1-8），创建时按需传参；
+5. 回复用简体中文，简洁、结构化（要点式），给出可执行的下一步建议；
+6. 报告解读要具体：引用成功率、得分、耗时、token 等数字，指出强弱项与改进建议。
 """
 
 GENERATE_WEBTASK_PROMPT = """你是 Web 任务设计专家。请为本地 Web Agent 评测环境设计 {count} 个「{topic}」主题的测试任务。
@@ -92,22 +96,48 @@ def get_master_model(db) -> Optional[ModelConfig]:
 # 对话入口
 # ---------------------------------------------------------------------------
 
-def chat(db, messages: List[dict], context: Optional[dict] = None) -> dict:
-    """AI 助手对话主循环（Function Calling）。返回 {reply, tool_trace}。"""
+def chat(db, messages: List[dict], context: Optional[dict] = None,
+         on_event: Optional[Callable[[dict], None]] = None) -> dict:
+    """AI 助手对话主循环（Function Calling）。返回 {reply, tool_trace}。
+
+    on_event(event)：可选实时事件回调，驱动前端「正在做什么」展示：
+      {"type": "round", "round": n}            开始新一轮工具调用
+      {"type": "delta", "delta": text, "kind": "reasoning|content"}  模型增量
+      {"type": "tool_start", "name": ..., "arguments": {...}}        工具开始执行
+      {"type": "tool_end", "name": ..., "ok": bool}                  工具执行完成
+    流式不改变最终返回结构，调用方可用 on_event=None 走纯同步。
+    """
     master = get_master_model(db)
     if master is None:
         raise LLMClientConfigError("尚未配置主控模型：请到「系统设置 → AI 主控模型」选择一个已启用的模型")
+
+    def _emit(event: dict) -> None:
+        if on_event is None:
+            return
+        try:
+            on_event(event)
+        except Exception:  # noqa: BLE001 回调异常不影响主流程
+            logger.debug("ai_assistant on_event 回调异常", exc_info=True)
 
     context_text = _build_context_text(db, context)
     conversation: List[dict] = [{"role": "system", "content": SYSTEM_PROMPT_TEMPLATE.format(context=context_text)}]
     conversation.extend(_sanitize_messages(messages))
 
     tool_trace: List[dict] = []
-    for _ in range(MAX_TOOL_ROUNDS):
-        response = llm_client.chat(master, conversation, tools=AI_TOOLS)
+
+    def _on_delta(text: str, kind: str) -> None:
+        _emit({"type": "delta", "delta": text, "kind": kind})
+
+    for round_no in range(1, MAX_TOOL_ROUNDS + 1):
+        _emit({"type": "round", "round": round_no})
+        # 流式调用：把模型的思考/正文增量实时抛给前端（最终聚合结果与同步一致）
+        response = llm_client.chat(master, conversation, tools=AI_TOOLS,
+                                   stream=True, on_delta=_on_delta, max_attempts=1)
         tool_calls = response.get("tool_calls") or []
         if not tool_calls:
-            return {"reply": (response.get("content") or "").strip(), "tool_trace": tool_trace}
+            return {"reply": (response.get("content") or "").strip(),
+                    "reasoning": response.get("reasoning"),
+                    "tool_trace": tool_trace}
         conversation.append({
             "role": "assistant",
             "content": response.get("content"),
@@ -115,21 +145,160 @@ def chat(db, messages: List[dict], context: Optional[dict] = None) -> dict:
         })
         for tool_call in tool_calls:
             name, arguments = _parse_arguments(tool_call)
+            _emit({"type": "tool_start", "name": name, "arguments": arguments})
             result = _execute_tool(db, name, arguments)
+            _emit({"type": "tool_end", "name": name, "ok": bool(result.get("ok", True))})
             tool_trace.append({"name": name, "arguments": arguments, "result": result})
             conversation.append({
                 "role": "tool",
                 "tool_call_id": tool_call.get("id") or f"call_{id(tool_call)}",
                 "content": json.dumps(result, ensure_ascii=False)[:8000],
             })
-    # 工具轮次用尽：让模型基于已有信息直接总结
+    # 工具轮次用尽：让模型基于已有信息直接总结（不传 tools，避免再次调用）
     conversation.append({"role": "user", "content": "请基于以上工具结果直接给出最终回复，不要再调用工具。"})
-    response = llm_client.chat(master, conversation)
-    return {"reply": (response.get("content") or "").strip(), "tool_trace": tool_trace}
+    response = llm_client.chat(master, conversation, stream=True, on_delta=_on_delta, max_attempts=1)
+    return {"reply": (response.get("content") or "").strip(),
+            "reasoning": response.get("reasoning"), "tool_trace": tool_trace}
 
 
 class LLMClientConfigError(Exception):
     """主控模型未配置（API 层转 400 可读错误）。"""
+
+
+# ---------------------------------------------------------------------------
+# 流式状态（进程内）：AI 助手一次对话的实时进度，供前端轮询
+# ---------------------------------------------------------------------------
+#
+# 键为前端传入的 request_id（前端生成 UUID）。结构：
+#   {"status": "running|done|error", "content": "...", "reasoning": "...",
+#    "round": n, "activity": [{"phase": "tool_start|tool_end|round", ...}],
+#    "tool_trace": [...], "reply": "...", "error": None, "started_at": ...}
+_RUNS: dict = {}
+_RUNS_LOCK = threading.Lock()
+_RUN_TTL_SECONDS = 1800  # 完成态保留 30 分钟，避免无限堆积
+
+
+def _now_iso() -> str:
+    from datetime import datetime
+
+    return datetime.now().isoformat(sep=" ", timespec="seconds")
+
+
+def start_chat_stream(db, messages: List[dict], context: Optional[dict],
+                      request_id: str) -> dict:
+    """异步流式对话：立刻返回 request_id 与初始状态，后台线程跑工具循环。
+
+    前端随后轮询 `get_run_state(request_id)` 取实时增量；
+    结束后状态保留（含最终 reply / tool_trace），前端自行清理。
+    """
+    if get_master_model(db) is None:
+        raise LLMClientConfigError("尚未配置主控模型：请到「系统设置 → AI 主控模型」选择一个已启用的模型")
+    rid = (request_id or "").strip() or f"run-{int(__import__('time').time() * 1000)}"
+    with _RUNS_LOCK:
+        _prune_runs_locked()
+        if rid in _RUNS and _RUNS[rid].get("status") == "running":
+            raise ValueError("该请求仍在进行中，请稍候")
+        _RUNS[rid] = {
+            "status": "running",
+            "content": "",
+            "reasoning": "",
+            "round": 0,
+            "activity": [],
+            "tool_trace": [],
+            "reply": None,
+            "error": None,
+            "started_at": _now_iso(),
+            "finished_at": None,
+        }
+    snapshot_messages = [dict(m) for m in (messages or [])]
+    snapshot_context = dict(context or {})
+
+    def _runner() -> None:
+        from ..database import SessionLocal
+
+        local_db = SessionLocal()
+        try:
+            def _on_event(event: dict) -> None:
+                with _RUNS_LOCK:
+                    state = _RUNS.get(rid)
+                    if state is None:
+                        return
+                    etype = event.get("type")
+                    if etype == "delta":
+                        if event.get("kind") == "reasoning":
+                            state["reasoning"] += event.get("delta") or ""
+                        else:
+                            state["content"] += event.get("delta") or ""
+                    elif etype == "round":
+                        state["round"] = event.get("round") or state["round"]
+                        state["content"] = ""  # 新一轮重新累积正文
+                        state["activity"].append({"phase": "round", "round": state["round"]})
+                    elif etype == "tool_start":
+                        state["activity"].append({
+                            "phase": "tool_start",
+                            "name": event.get("name"),
+                            "arguments": event.get("arguments"),
+                        })
+                    elif etype == "tool_end":
+                        state["activity"].append({
+                            "phase": "tool_end",
+                            "name": event.get("name"),
+                            "ok": event.get("ok"),
+                        })
+
+            result = chat(local_db, snapshot_messages, snapshot_context, on_event=_on_event)
+            with _RUNS_LOCK:
+                state = _RUNS.get(rid)
+                if state is not None:
+                    state["status"] = "done"
+                    state["reply"] = result.get("reply")
+                    state["tool_trace"] = result.get("tool_trace") or []
+                    state["content"] = result.get("reply") or state.get("content") or ""
+                    state["finished_at"] = _now_iso()
+        except Exception as exc:  # noqa: BLE001 后台线程异常写进状态，供前端展示
+            logger.exception("AI 助手流式运行失败 request_id=%s", rid)
+            with _RUNS_LOCK:
+                state = _RUNS.get(rid)
+                if state is not None:
+                    state["status"] = "error"
+                    state["error"] = str(exc)
+                    state["finished_at"] = _now_iso()
+        finally:
+            local_db.close()
+
+    threading.Thread(target=_runner, daemon=True, name=f"ai-run-{rid}").start()
+    return get_run_state(rid) or {}
+
+
+def get_run_state(request_id: str) -> Optional[dict]:
+    """取某次流式对话的实时状态快照（不存在返回 None）。"""
+    with _RUNS_LOCK:
+        state = _RUNS.get(request_id)
+        if state is None:
+            return None
+        snapshot = dict(state)
+        snapshot["activity"] = [dict(item) for item in state.get("activity", [])]
+        snapshot["tool_trace"] = list(state.get("tool_trace", []))
+        snapshot["request_id"] = request_id
+        return snapshot
+
+
+def _prune_runs_locked() -> None:
+    """清理超过 TTL 的已完成状态（调用方须持锁）。"""
+    from datetime import datetime, timedelta
+
+    cutoff = datetime.now() - timedelta(seconds=_RUN_TTL_SECONDS)
+    for rid, state in list(_RUNS.items()):
+        if state.get("status") == "running":
+            continue
+        finished = state.get("finished_at")
+        if not finished:
+            continue
+        try:
+            if datetime.strptime(finished, "%Y-%m-%d %H:%M:%S") < cutoff:
+                _RUNS.pop(rid, None)
+        except ValueError:
+            continue
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +341,11 @@ def _tool_create_eval_task(db, args: dict) -> dict:
     agent_config = {}
     if args.get("max_steps"):
         agent_config["max_steps"] = max(1, min(int(args["max_steps"]), 64))
+    if args.get("max_rounds"):
+        agent_config["max_rounds"] = max(1, min(int(args["max_rounds"]), 8))
+    for flag in ("enable_tools", "enable_python"):
+        if flag in args and args[flag] is not None:
+            agent_config[flag] = bool(args[flag])
     task = EvalTask(
         name=name[:100],
         model_ids=json.dumps(model_ids),
@@ -468,7 +642,11 @@ AI_TOOLS = [
              "question_ids": {"type": "array", "items": {"type": "integer"}, "description": "直接指定题目 ID（须来自 search_questions 结果）"},
              "limit": {"type": "integer"},
              "concurrency": {"type": "integer"}, "max_retries": {"type": "integer"},
-             "max_steps": {"type": "integer"}, "judge_model_id": {"type": "integer"},
+             "max_steps": {"type": "integer", "description": "Agent 最大步数（4-64）；前端开发类建议 24-64"},
+             "max_rounds": {"type": "integer", "description": "前端开发（web_dev）生成/自审轮数（1-8）"},
+             "enable_tools": {"type": "boolean", "description": "是否启用工具调用（默认 true）"},
+             "enable_python": {"type": "boolean", "description": "是否启用 Python 沙箱（默认 true）"},
+             "judge_model_id": {"type": "integer"},
              "start": {"type": "boolean", "description": "默认 true 立即启动"}},
             ["model_names"]),
     _schema("list_models", "查看已配置的模型列表", {}),
@@ -490,25 +668,50 @@ AI_TOOLS = [
     _schema("resume_task", "恢复已暂停的任务", {"task_id": {"type": "integer"}}, ["task_id"]),
     _schema("score_case_subjectively", "对单个用例做主观评分（完成度/操作合理性/逻辑正确性 0-10 分）",
             {"case_run_id": {"type": "integer"}}, ["case_run_id"]),
+    _schema("start_task", "启动一个尚未运行的评测任务", {"task_id": {"type": "integer"}}, ["task_id"]),
+    _schema("score_task", "对已完成的任务执行自动打分（客观指标 + LLM 裁判）；use_judge=false 仅客观分",
+            {"task_id": {"type": "integer"}, "use_judge": {"type": "boolean"}}, ["task_id"]),
+    _schema("list_datasets", "列出内置公开数据集目录（key/名称/分类/题库现有题数）", {}),
+    _schema("download_dataset", "从官方可信源下载公开评测数据集并入库（后台异步，支持 humaneval/mbpp/gsm8k/math/mmlu/toolbench/agentbench/safety-refusal/webdev-crawled 等）",
+            {"key": {"type": "string", "description": "数据集 key，如 gsm8k"}}, ["key"]),
+    _schema("get_case_steps", "查看单个用例的执行步骤链路（思考/工具调用/结果/耗时）",
+            {"case_run_id": {"type": "integer"}, "limit": {"type": "integer"}}, ["case_run_id"]),
+    _schema("get_settings", "读取系统设置（并发/资源阈值/默认裁判模型/主控模型/自愈开关）", {}),
+    _schema("update_settings", "更新系统设置项（白名单字段：max_global_concurrency / cpu_pause_threshold / mem_pause_threshold / default_judge_model_id / ai_self_heal / poll_interval）",
+            {"max_global_concurrency": {"type": "integer"}, "cpu_pause_threshold": {"type": "number"},
+             "mem_pause_threshold": {"type": "number"}, "default_judge_model_id": {"type": "integer"},
+             "ai_self_heal": {"type": "boolean"}, "poll_interval": {"type": "number"}}),
+    _schema("list_chat_sessions", "查看多模型并行聊天的历史会话列表",
+            {"limit": {"type": "integer"}}),
 ]
 
-_TOOL_TABLE = {
-    "create_eval_task": _tool_create_eval_task,
-    "list_models": _tool_list_models,
-    "list_tasks": _tool_list_tasks,
-    "get_task_report": _tool_get_task_report,
-    "search_questions": _tool_search_questions,
-    "crawl_webtasks": _tool_crawl_webtasks,
-    "generate_webtasks": _tool_generate_webtasks,
-    "retry_failed_cases": _tool_retry_failed_cases,
-    "pause_task": _tool_pause_task,
-    "resume_task": _tool_resume_task,
-    "score_case_subjectively": _tool_score_case_subjectively,
+# 工具名 → 处理函数名（惰性解析：补充工具定义在本节之后，模块加载期不能直接引用）
+_TOOL_TABLE_NAMES = {
+    "create_eval_task": "_tool_create_eval_task",
+    "list_models": "_tool_list_models",
+    "list_tasks": "_tool_list_tasks",
+    "get_task_report": "_tool_get_task_report",
+    "search_questions": "_tool_search_questions",
+    "crawl_webtasks": "_tool_crawl_webtasks",
+    "generate_webtasks": "_tool_generate_webtasks",
+    "retry_failed_cases": "_tool_retry_failed_cases",
+    "pause_task": "_tool_pause_task",
+    "resume_task": "_tool_resume_task",
+    "score_case_subjectively": "_tool_score_case_subjectively",
+    "start_task": "_tool_start_task",
+    "score_task": "_tool_score_task",
+    "list_datasets": "_tool_list_datasets",
+    "download_dataset": "_tool_download_dataset",
+    "get_case_steps": "_tool_get_case_steps",
+    "get_settings": "_tool_get_settings",
+    "update_settings": "_tool_update_settings",
+    "list_chat_sessions": "_tool_list_chat_sessions",
 }
 
 
 def _execute_tool(db, name: str, arguments: dict) -> dict:
-    handler = _TOOL_TABLE.get(name)
+    handler_name = _TOOL_TABLE_NAMES.get(name)
+    handler = globals().get(handler_name) if handler_name else None
     if handler is None:
         return {"ok": False, "error": f"未知工具: {name}"}
     try:
@@ -516,6 +719,138 @@ def _execute_tool(db, name: str, arguments: dict) -> dict:
     except Exception as exc:  # noqa: BLE001 工具异常写回模型自纠
         logger.exception("AI 工具执行失败: %s", name)
         return {"ok": False, "error": f"工具执行异常: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# 补充工具：覆盖平台其余核心能力（任务控制 / 打分 / 数据集 / 系统设置 / 多模型聊天）
+# ---------------------------------------------------------------------------
+
+def _tool_start_task(db, args: dict) -> dict:
+    task = db.get(EvalTask, int(args.get("task_id") or 0))
+    if task is None:
+        return {"ok": False, "error": f"任务不存在: {args.get('task_id')}"}
+    if task.status == "running":
+        return {"ok": True, "task_id": task.id, "status": task.status, "message": "任务已在运行中"}
+    from datetime import datetime
+
+    task.status = "running"
+    task.started_at = task.started_at or datetime.now()
+    task.finished_at = None
+    db.commit()
+    from . import scheduler as scheduler_module
+
+    scheduler_module.scheduler.wake()
+    return {"ok": True, "task_id": task.id, "status": task.status}
+
+
+def _tool_score_task(db, args: dict) -> dict:
+    """对任务执行客观判分 + LLM-as-Judge 裁判评分（可传 use_judge=false 只跑客观分）。"""
+    task_id = args.get("task_id")
+    task = db.get(EvalTask, int(task_id)) if task_id is not None else None
+    if task is None:
+        return {"ok": False, "error": f"任务不存在: {task_id}"}
+    use_judge = args.get("use_judge")
+    use_judge = True if use_judge is None else bool(use_judge)
+    result = scorer.score_task(task_id=int(task.id), use_judge=use_judge,
+                               time_budget_seconds=180, db=db)
+    return {"ok": True, "task_id": task.id, **{k: result.get(k) for k in
+            ("scored", "skipped", "judge_failed", "timed_out")}}
+
+
+def _tool_download_dataset(db, args: dict) -> dict:
+    """下载公开评测数据集入库（后台线程，返回 job_id 供后续查询进度）。"""
+    key = str(args.get("key") or "").strip()
+    if not key:
+        from .dataset_hub import catalog_with_status
+
+        return {"ok": False, "error": "缺少 key",
+                "available": [item.get("key") for item in catalog_with_status(db)]}
+    from .dataset_hub import start_download
+
+    try:
+        job_id = start_download(key)
+    except KeyError:
+        from .dataset_hub import catalog_with_status
+
+        return {"ok": False, "error": f"未知数据集: {key}",
+                "available": [item.get("key") for item in catalog_with_status(db)]}
+    return {"ok": True, "job_id": job_id, "key": key,
+            "message": "下载已在后台启动，稍后用 list_datasets 查看入库进度"}
+
+
+def _tool_list_datasets(db, args: dict) -> dict:
+    from .dataset_hub import catalog_with_status
+
+    items = catalog_with_status(db)
+    return {"ok": True, "datasets": [
+        {"key": item.get("key"), "name": item.get("name"), "category": item.get("category"),
+         "total": item.get("total"), "in_db": item.get("in_db")}
+        for item in items
+    ]}
+
+
+def _tool_get_settings(db, args: dict) -> dict:
+    from .settings_store import get_settings
+
+    settings = get_settings(db)
+    return {"ok": True, "settings": {
+        key: settings.get(key) for key in (
+            "max_global_concurrency", "cpu_pause_threshold", "mem_pause_threshold",
+            "default_judge_model_id", "master_model_id", "ai_self_heal", "poll_interval")
+    }}
+
+
+def _tool_update_settings(db, args: dict) -> dict:
+    from .settings_store import set_settings
+
+    updates = {}
+    for key in ("max_global_concurrency", "cpu_pause_threshold", "mem_pause_threshold",
+                "default_judge_model_id", "ai_self_heal", "poll_interval"):
+        if key in args and args[key] is not None:
+            updates[key] = args[key]
+    if not updates:
+        return {"ok": False, "error": "没有需要更新的配置项"}
+    updated, errors = set_settings(db, updates)
+    if errors:
+        return {"ok": False, "error": "；".join(errors), "updated": updated}
+    return {"ok": True, "updated": updated}
+
+
+def _tool_get_case_steps(db, args: dict) -> dict:
+    """查看某个用例的执行步骤链路（工具调用留痕与结果摘要）。"""
+    from ..models import StepLog
+
+    case_id = args.get("case_run_id")
+    case = db.get(CaseRun, int(case_id)) if case_id is not None else None
+    if case is None:
+        return {"ok": False, "error": f"用例不存在: {case_id}"}
+    limit = max(1, min(int(args.get("limit") or 20), 60))
+    logs = (db.query(StepLog).filter(StepLog.case_run_id == case.id)
+            .order_by(StepLog.step_index.asc()).limit(limit).all())
+    return {"ok": True, "case_run_id": case.id, "status": case.status, "is_correct": case.is_correct,
+            "steps": [{"step_index": log.step_index, "type": log.type, "tool_name": log.tool_name,
+                       "content": (log.content or "")[:400], "result": (log.result or "")[:400],
+                       "duration_ms": log.duration_ms}
+                      for log in logs]}
+
+
+def _tool_list_chat_sessions(db, args: dict) -> dict:
+    from ..models import ChatSession
+
+    rows = db.query(ChatSession).order_by(ChatSession.id.desc()).limit(
+        max(1, min(int(args.get("limit") or 10), 30))).all()
+    return {"ok": True, "sessions": [
+        {"id": s.id, "title": s.title, "model_ids": _safe_json_list(s.model_ids),
+         "updated_at": str(s.updated_at)} for s in rows
+    ]}
+
+
+def _safe_json_list(raw) -> list:
+    try:
+        parsed = json.loads(raw or "[]")
+        return parsed if isinstance(parsed, list) else []
+    except (ValueError, TypeError):
+        return []
 
 
 # ---------------------------------------------------------------------------

@@ -24,11 +24,16 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     messages: List[ChatMessage] = Field(default_factory=list)
     context: Optional[dict] = None
+    request_id: Optional[str] = None
 
 
 @router.post("/chat")
 def ai_chat(payload: ChatRequest, db: Session = Depends(get_db)):
-    """AI 助手对话（Function Calling 驱动平台能力）。"""
+    """AI 助手对话（Function Calling 驱动平台能力）。
+
+    兼容同步用法（直接返回完整 reply）；前端新版走 /chat/stream 异步流式，
+    可实时看到「正在做什么」与正文增量。
+    """
     from ..services import llm_client
 
     try:
@@ -38,6 +43,31 @@ def ai_chat(payload: ChatRequest, db: Session = Depends(get_db)):
     except llm_client.LLMError as exc:
         return fail(f"主控模型调用失败: {exc.message}", code=400)
     return ok(result)
+
+
+@router.post("/chat/stream")
+def ai_chat_stream(payload: ChatRequest, db: Session = Depends(get_db)):
+    """异步流式对话：立刻返回 request_id，随后轮询 /chat/stream/{request_id} 取增量。"""
+    if not payload.request_id:
+        return fail("缺少 request_id（前端生成唯一标识）")
+    try:
+        state = ai_assistant.start_chat_stream(
+            db, [m.model_dump() for m in payload.messages], payload.context, payload.request_id,
+        )
+    except ai_assistant.LLMClientConfigError as exc:
+        return fail(str(exc), code=400)
+    except ValueError as exc:
+        return fail(str(exc))
+    return ok(state)
+
+
+@router.get("/chat/stream/{request_id}")
+def ai_chat_stream_state(request_id: str):
+    """轮询 AI 助手流式状态：{status, content, reasoning, activity, tool_trace, reply, error}。"""
+    state = ai_assistant.get_run_state(request_id)
+    if state is None:
+        return fail(f"请求不存在或已过期: {request_id}")
+    return ok(state)
 
 
 @router.get("/onboarding")

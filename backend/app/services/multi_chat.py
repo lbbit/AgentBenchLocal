@@ -346,6 +346,8 @@ def start_message(db: Session, session_id: int, content: str,
             "error": None,
             "duration_ms": None,
             "completion_tokens": None,
+            "first_token_ms": None,
+            "elapsed_ms": None,
         }
         for mid in model_ids
     ]
@@ -402,11 +404,15 @@ def _stream_one_model(model: Optional[ModelConfig], model_id: int, messages: Lis
             entry = state["models"].get(str(model_id))
             if entry is None:
                 return
+            # 首个增量到达时间（相对本轮开始，毫秒）——用于前端计算实时生成速度
+            if entry.get("first_token_ms") is None:
+                entry["first_token_ms"] = int((time.monotonic() - started) * 1000)
             if kind == "reasoning":
                 entry["reasoning"] += delta
             else:
                 entry["content"] += delta
             entry["status"] = _LIVE_MODEL_STREAMING
+            entry["elapsed_ms"] = int((time.monotonic() - started) * 1000)
 
     try:
         kwargs: Dict[str, Any] = {}

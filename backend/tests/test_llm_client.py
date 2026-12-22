@@ -530,6 +530,53 @@ def _reasoning_chunk(reasoning=None, content=None, finish_reason=None):
     )
 
 
+def _legacy_reasoning_chunk(reasoning=None, content=None, finish_reason=None):
+    """构造用 delta.reasoning（非标准字段名）的流式 chunk。
+
+    部分网关（如 GLM 中转）把思考增量放在 reasoning 而非 reasoning_content，
+    且 openai SDK 会把未知字段收进 model_extra，解析必须两条路径都兼容。
+    """
+    return SimpleNamespace(
+        choices=[SimpleNamespace(
+            delta=SimpleNamespace(content=content, tool_calls=None, reasoning=reasoning,
+                                  model_extra={"reasoning": reasoning}),
+            finish_reason=finish_reason,
+        )],
+        usage=None,
+    )
+
+
+def test_chat_stream_accepts_legacy_reasoning_field(monkeypatch, no_sleep):
+    """delta.reasoning 字段同样被识别为思考增量（GLM 网关兼容）。"""
+    chunks = [
+        _legacy_reasoning_chunk(reasoning="先思考"),
+        _legacy_reasoning_chunk(reasoning="再回复"),
+        _legacy_reasoning_chunk(content="答案"),
+    ]
+    _install_fake_client(monkeypatch, [chunks])
+    deltas = []
+    result = chat(_ModelCfg(), [{"role": "user", "content": "问"}], stream=True,
+                  on_delta=lambda text, kind: deltas.append((kind, text)))
+    assert deltas == [("reasoning", "先思考"), ("reasoning", "再回复"), ("content", "答案")]
+    assert result["reasoning"] == "先思考再回复"
+    assert result["content"] == "答案"
+
+
+def test_normalize_response_accepts_legacy_reasoning_field():
+    """非流式响应：message 上用 reasoning 字段时同样提取为思考过程。"""
+    resp = SimpleNamespace(
+        choices=[SimpleNamespace(
+            message=SimpleNamespace(content="答案", tool_calls=None, reasoning="非流式思考",
+                                    model_extra={"reasoning": "非流式思考"}),
+            finish_reason="stop",
+        )],
+        usage=SimpleNamespace(prompt_tokens=3, completion_tokens=4),
+    )
+    normalized = llm_client._normalize_response(resp)
+    assert normalized["reasoning"] == "非流式思考"
+    assert normalized["content"] == "答案"
+
+
 def test_chat_stream_on_delta_receives_reasoning_and_content(monkeypatch, no_sleep):
     """on_delta 回调：思考增量（kind=reasoning）与正文增量（kind=content）逐块送达。"""
     chunks = [

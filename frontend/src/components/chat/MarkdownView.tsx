@@ -12,7 +12,7 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import ReactMarkdown from "react-markdown"
 import remarkGfm from "remark-gfm"
-import { Code2, Eye, Maximize2 } from "lucide-react"
+import { CircleCheck, Code2, Copy, Eye, Maximize2 } from "lucide-react"
 
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
@@ -22,6 +22,48 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+
+/* ------------------------------------------------------------------ */
+/* 复制按钮                                             */
+/* ------------------------------------------------------------------ */
+
+export function CopyButton({ text, label = "复制", className }: { text: string; label?: string; className?: string }) {
+  const [copied, setCopied] = useState(false)
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(text)
+    } catch {
+      // 剪贴板 API 不可用（非安全上下文等）时回退 execCommand
+      const ta = document.createElement("textarea")
+      ta.value = text
+      ta.style.position = "fixed"
+      ta.style.opacity = "0"
+      document.body.appendChild(ta)
+      ta.select()
+      try {
+        document.execCommand("copy")
+      } catch {
+        // ignore
+      }
+      document.body.removeChild(ta)
+    }
+    setCopied(true)
+    window.setTimeout(() => setCopied(false), 1500)
+  }
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="sm"
+      className={cn("h-6 px-1.5 text-xs", className)}
+      onClick={() => void handleCopy()}
+      title="复制原始文本（Markdown 源码），可保存为 .md / .html 文件"
+    >
+      {copied ? <CircleCheck className="h-3 w-3 text-emerald-500" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+      {copied ? "已复制" : label}
+    </Button>
+  )
+}
 
 /* ------------------------------------------------------------------ */
 /* Mermaid 渲染                                 */
@@ -48,11 +90,20 @@ function isDarkTheme(): boolean {
   return typeof document !== "undefined" && document.documentElement.classList.contains("dark")
 }
 
-function MermaidBlock({ code }: { code: string }) {
+function MermaidBlock({ code, streaming }: { code: string; streaming?: boolean }) {
   const [svg, setSvg] = useState<string>("")
   const [error, setError] = useState<string>("")
   const [zoom, setZoom] = useState(false)
   const idRef = useRef<string>(`mermaid-${Date.now()}-${mermaidSeq++}`)
+  // 流式期间内容持续变化 → 每次 render 开销大且图会闪；防抖 800ms 后才真正渲染
+  const [debounced, setDebounced] = useState(code)
+  useEffect(() => {
+    if (streaming) {
+      const timer = window.setTimeout(() => setDebounced(code), 800)
+      return () => window.clearTimeout(timer)
+    }
+    setDebounced(code)
+  }, [code, streaming])
 
   useEffect(() => {
     let cancelled = false
@@ -66,21 +117,27 @@ function MermaidBlock({ code }: { code: string }) {
           theme: isDarkTheme() ? "dark" : "default",
           fontFamily: "inherit",
         })
-        const { svg: rendered } = await mermaid.render(id, code)
+        const { svg: rendered } = await mermaid.render(id, debounced)
         if (!cancelled) {
           setSvg(rendered)
           setError("")
         }
       } catch (err) {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : "mermaid 渲染失败")
+          // 流式中代码不完整导致解析失败属正常现象：只提示等待，不显示原始码刷屏
+          if (streaming) {
+            setError("")
+            setSvg("")
+          } else {
+            setError(err instanceof Error ? err.message : "mermaid 渲染失败")
+          }
         }
       }
     })()
     return () => {
       cancelled = true
     }
-  }, [code])
+  }, [debounced, streaming])
 
   if (error) {
     return (
@@ -133,29 +190,46 @@ function MermaidBlock({ code }: { code: string }) {
 /* HTML 预览                                                            */
 /* ------------------------------------------------------------------ */
 
-function HtmlPreviewBlock({ code }: { code: string }) {
+function HtmlPreviewBlock({ code, streaming }: { code: string; streaming?: boolean }) {
   const [zoom, setZoom] = useState(false)
+  // 流式期间内容持续变化，iframe srcDoc 每次重设都会整页重载（白屏闪烁）：
+  // 生成中只渲染「已收到的最后一份稳定快照」（防抖 800ms），完成后渲染最终版。
+  const [debounced, setDebounced] = useState(code)
+  useEffect(() => {
+    if (streaming) {
+      const timer = window.setTimeout(() => setDebounced(code), 800)
+      return () => window.clearTimeout(timer)
+    }
+    // 流式结束：以最终内容为准
+    setDebounced(code)
+  }, [code, streaming])
+  const stable = streaming ? debounced : code
   return (
     <>
       <div className="my-2 overflow-hidden rounded-md border">
         <div className="flex items-center justify-between gap-2 border-b bg-muted/50 px-2 py-1">
           <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
             <Eye className="h-3 w-3" aria-hidden="true" />
-            HTML 预览（内嵌）
+            HTML 预览（内嵌）{streaming && " · 生成中，每 0.8s 刷新"}
           </span>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-6 px-1.5 text-xs"
-            onClick={() => setZoom(true)}
-          >
-            <Maximize2 className="h-3 w-3" aria-hidden="true" />
-            放大
-          </Button>
+          <div className="flex items-center gap-1">
+            <CopyButton text={code} className="text-muted-foreground" />
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 px-1.5 text-xs"
+              onClick={() => setZoom(true)}
+            >
+              <Maximize2 className="h-3 w-3" aria-hidden="true" />
+              放大
+            </Button>
+          </div>
         </div>
         <iframe
-          srcDoc={code}
+          // key 用内容哈希长度：仅当内容真正变化时才重挂载，避免父级重渲染导致闪烁
+          key={`html-preview-${stable.length}-${stable.slice(0, 32)}`}
+          srcDoc={stable}
           title="HTML 预览"
           className="h-[280px] w-full border-0 bg-white"
           sandbox="allow-scripts allow-forms allow-popups"
@@ -184,22 +258,23 @@ function HtmlPreviewBlock({ code }: { code: string }) {
 /* 代码块                                 */
 /* ------------------------------------------------------------------ */
 
-function CodeBlock({ language, code }: { language: string; code: string }) {
+function CodeBlock({ language, code, streaming }: { language: string; code: string; streaming?: boolean }) {
   const lang = language.toLowerCase()
   if (lang === "mermaid") {
-    return <MermaidBlock code={code} />
+    return <MermaidBlock code={code} streaming={streaming} />
   }
   if (lang === "html" || lang === "htm") {
-    return <HtmlPreviewBlock code={code} />
+    return <HtmlPreviewBlock code={code} streaming={streaming} />
   }
   return (
     <div className="my-2 overflow-hidden rounded-md border bg-zinc-900 dark:bg-zinc-950">
-      {language && (
-        <div className="flex items-center gap-1 border-b border-zinc-700/60 px-2 py-1 text-[11px] text-zinc-400">
+      <div className="flex items-center justify-between gap-2 border-b border-zinc-700/60 px-2 py-1">
+        <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400">
           <Code2 className="h-3 w-3" aria-hidden="true" />
           {language}
-        </div>
-      )}
+        </span>
+        <CopyButton text={code} className="text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800" />
+      </div>
       <pre className="overflow-x-auto p-2.5 font-mono text-xs leading-relaxed text-zinc-100">
         <code>{code}</code>
       </pre>
@@ -217,7 +292,12 @@ function langFromClassName(className?: string): string {
   return match ? match[1] : ""
 }
 
-export function MarkdownView({ content, className }: { content: string; className?: string }) {
+export function MarkdownView({ content, className, streaming }: {
+  content: string
+  className?: string
+  /** 流式生成中：mermaid / html 块防抖渲染，减少闪烁 */
+  streaming?: boolean
+}) {
   const rendered = useMemo(() => content ?? "", [content])
   return (
     <div className={cn("md-body break-words text-sm leading-relaxed", className)}>
@@ -233,7 +313,7 @@ export function MarkdownView({ content, className }: { content: string; classNam
                 <code className="rounded bg-muted px-1 py-0.5 font-mono text-[0.85em]">{text}</code>
               )
             }
-            return <CodeBlock language={language} code={text} />
+            return <CodeBlock language={language} code={text} streaming={streaming} />
           },
           pre({ children }) {
             // code 已自行渲染 <pre>，这里直接透传避免双层 pre

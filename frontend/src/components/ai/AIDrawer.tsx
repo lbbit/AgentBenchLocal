@@ -2,6 +2,8 @@
  * AI 助手侧边抽屉（全局挂载于 AppLayout）：
  * - 右下角浮动圆球按钮 → 展开 400px 侧边抽屉（移动端全宽）；
  * - 头部展示主控模型（未配置时黄色提示条 + 跳设置页）；
+ * - 流式对话：发出去立刻显示用户气泡，随后轮询 /ai/chat/stream/{id} 实时展示
+ *   思考过程、正文 Markdown 增量，以及「正在做什么」（工具调用活动）；
  * - 消息气泡 + 工具调用留痕 + 快捷指令 chips；
  * - 发送携带最近 20 条历史上下文；首次打开拉取新用户引导。
  */
@@ -9,10 +11,11 @@ import { Bot, Loader2, Send, Settings, X } from "lucide-react"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useLocation, useNavigate } from "react-router-dom"
 
-import { aiChat, getAiOnboarding, getMasterConfig } from "@/api/endpoints"
+import { aiChatStream, getAiChatStream, getAiOnboarding, getMasterConfig } from "@/api/endpoints"
 import { ApiError } from "@/api/client"
-import type { AiOnboarding, MasterConfig } from "@/api/types"
-import { AiMessageBubble, AiThinkingBubble, type AiChatEntry } from "@/components/ai/AiMessageBubble"
+import type { AiOnboarding, AiRunState, MasterConfig } from "@/api/types"
+import { AiMessageBubble, type AiChatEntry } from "@/components/ai/AiMessageBubble"
+import { AiRunLiveBubble } from "@/components/ai/AiRunLiveBubble"
 import { AiOnboardingCard } from "@/components/ai/AiOnboardingCard"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
@@ -26,6 +29,8 @@ const QUICK_PROMPTS = [
   "总结最近一次评测结果",
   "用已配置的模型跑雨夜便利店任务",
   "生成 3 个电商下单测试题",
+  "列出我配置的模型和题库",
+  "把并发数调到 12",
 ] as const
 
 let entrySeq = 0
@@ -44,6 +49,8 @@ export function AIDrawer() {
   const [onboarding, setOnboarding] = useState<AiOnboarding | null>(null)
   const [onboardingDismissed, setOnboardingDismissed] = useState(false)
   const [composing, setComposing] = useState(false)
+  /** 当轮流式状态（轮询 /ai/chat/stream/{id}） */
+  const [runState, setRunState] = useState<AiRunState | null>(null)
 
   const navigate = useNavigate()
   const location = useLocation()
@@ -103,7 +110,7 @@ export function AIDrawer() {
     navigate("/settings")
   }
 
-  /** 发送消息：乐观追加用户气泡 → 调用 aiChat → 追加回复/错误气泡 */
+  /** 发送消息：乐观追加用户气泡 → 发起流式对话 → 轮询实时状态 → 收尾成正式消息 */
   const sendMessage = async (rawText: string) => {
     const text = rawText.trim()
     if (text === "" || sending) {
@@ -114,20 +121,48 @@ export function AIDrawer() {
     const history = messages.filter(entry => !entry.isError).slice(-HISTORY_LIMIT)
     setMessages(prev => [...prev, userEntry])
     setSending(true)
+    const requestId = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    setRunState(null)
     try {
-      const result = await aiChat(
+      const initial = await aiChatStream(
         [...history, userEntry].map(entry => ({ role: entry.role, content: entry.content })),
-        { page: location.pathname }
+        { page: location.pathname },
+        requestId
       )
-      setMessages(prev => [
-        ...prev,
-        {
-          id: nextEntryId(),
-          role: "assistant",
-          content: result.reply || "（模型返回了空回复，请重试）",
-          toolTrace: result.tool_trace ?? [],
-        },
-      ])
+      setRunState(initial)
+      // 轮询实时状态直到 done / error
+      let finalState: AiRunState | null = initial
+      const startedAt = Date.now()
+      while (finalState && finalState.status === "running") {
+        if (Date.now() - startedAt > 5 * 60 * 1000) {
+          break // 5 分钟硬上限，避免永久轮询
+        }
+        await new Promise(resolve => window.setTimeout(resolve, 300))
+        finalState = await getAiChatStream(requestId)
+        setRunState(finalState)
+      }
+      if (finalState && finalState.status === "done") {
+        setMessages(prev => [
+          ...prev,
+          {
+            id: nextEntryId(),
+            role: "assistant",
+            content: finalState?.reply || finalState?.content || "（模型返回了空回复，请重试）",
+            reasoning: finalState?.reasoning || null,
+            toolTrace: finalState?.tool_trace ?? [],
+          },
+        ])
+      } else if (finalState && finalState.status === "error") {
+        setMessages(prev => [
+          ...prev,
+          {
+            id: nextEntryId(),
+            role: "assistant",
+            isError: true,
+            content: `AI 助手执行失败：${finalState?.error ?? "未知错误"}`,
+          },
+        ])
+      }
     } catch (err) {
       // client.ts 已统一 toast；此处追加引导气泡，400 通常是主控模型未配置
       const isConfigError = err instanceof ApiError && err.code === 400
@@ -149,6 +184,7 @@ export function AIDrawer() {
           .finally(() => setMasterReady(true))
       }
     } finally {
+      setRunState(null)
       setSending(false)
     }
   }
@@ -260,7 +296,15 @@ export function AIDrawer() {
             ) : (
               messages.map(entry => <AiMessageBubble key={entry.id} message={entry} />)
             )}
-            {sending && <AiThinkingBubble />}
+            {sending && <AiRunLiveBubble state={runState ?? {
+              request_id: "",
+              status: "running",
+              content: "",
+              reasoning: "",
+              round: 0,
+              activity: [],
+              tool_trace: [],
+            }} />}
           </div>
 
           {/* 快捷指令 chips */}

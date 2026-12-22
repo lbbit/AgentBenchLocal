@@ -1,17 +1,21 @@
 /**
  * AI 助手消息气泡：user 右侧主色 / assistant 左侧 muted；
- * assistant 文本 whitespace-pre-wrap 支持多行；携带 tool_trace 时
+ * assistant 用 Markdown 渲染（支持表格/代码/HTML 预览/mermaid）；携带 tool_trace 时
  * 在气泡下方渲染可折叠的工具调用留痕。
  */
 import { Bot, CircleAlert } from "lucide-react"
 
 import { AiToolTrace } from "@/components/ai/AiToolTrace"
+import { AiReasoningDisclosure } from "@/components/ai/AiReasoningDisclosure"
+import { LazyMarkdown } from "@/components/ai/LazyMarkdown"
 import { cn } from "@/lib/utils"
 
 export interface AiChatEntry {
   id: string
   role: "user" | "assistant"
   content: string
+  /** 思考过程（思考型网关返回） */
+  reasoning?: string | null
   /** assistant 回复携带的工具调用留痕 */
   toolTrace?: Array<Record<string, unknown>>
   /** 错误消息（如主控模型未配置）：红色描边气泡展示 */
@@ -38,20 +42,34 @@ export function AiMessageBubble({ message }: { message: AiChatEntry }) {
       )}
       <div
         className={cn(
-          "max-w-[85%] rounded-2xl px-3 py-2 text-sm leading-relaxed",
+          "max-w-[85%] min-w-0 rounded-2xl px-3 py-2 text-sm leading-relaxed",
           isUser
             ? "rounded-br-sm bg-primary text-primary-foreground"
             : "rounded-bl-sm bg-muted text-foreground",
           message.isError && "border border-destructive/40 bg-destructive/10"
         )}
       >
-        <p className="whitespace-pre-wrap break-words">{message.content}</p>
+        {isUser ? (
+          <p className="whitespace-pre-wrap break-words">{message.content}</p>
+        ) : message.isError ? (
+          <p className="whitespace-pre-wrap break-words">{message.content}</p>
+        ) : (
+          <>
+            {message.reasoning ? <AiReasoningBlock text={message.reasoning} /> : null}
+            <LazyMarkdown content={message.content} />
+          </>
+        )}
         {!isUser && message.toolTrace && message.toolTrace.length > 0 && (
           <AiToolTrace trace={message.toolTrace} />
         )}
       </div>
     </div>
   )
+}
+
+/** 思考过程折叠块：默认折叠，折叠态显示最后一行 */
+function AiReasoningBlock({ text, streaming }: { text: string; streaming?: boolean }) {
+  return <AiReasoningDisclosure text={text} streaming={streaming} />
 }
 
 /** 发送中的「思考中」占位气泡：三点跳动动画 */

@@ -222,6 +222,61 @@ class TestChatLoop:
         finally:
             db.close()
 
+    def test_stream_state_reports_activity_and_reply(self, monkeypatch, db_session=None):
+        """流式对话：状态从 running 到 done，含工具活动记录与最终回复。"""
+        import time
+
+        from app.database import SessionLocal
+
+        db = SessionLocal()
+        try:
+            model = _make_model(db)
+            set_settings(db, {"master_model_id": model.id})
+            calls = {"n": 0}
+
+            def fake_chat(model_cfg, conversation, tools=None, **kwargs):
+                calls["n"] += 1
+                on_delta = kwargs.get("on_delta")
+                if on_delta:
+                    on_delta("思考一下", "reasoning")
+                if calls["n"] == 1:
+                    return {"content": None, "tool_calls": [{
+                        "id": "call_1", "type": "function",
+                        "function": {"name": "list_models", "arguments": "{}"},
+                    }]}
+                if on_delta:
+                    on_delta("共 1 个模型", "content")
+                return {"content": "共 1 个模型", "tool_calls": None}
+
+            monkeypatch.setattr(ai_assistant.llm_client, "chat", fake_chat)
+            rid = "test-stream-activity"
+            ai_assistant.start_chat_stream(db, [{"role": "user", "content": "有哪些模型"}], None, rid)
+            state = None
+            for _ in range(200):
+                state = ai_assistant.get_run_state(rid)
+                if state and state["status"] != "running":
+                    break
+                time.sleep(0.05)
+            assert state is not None
+            assert state["status"] == "done"
+            assert state["reply"] == "共 1 个模型"
+            phases = [item["phase"] for item in state["activity"]]
+            assert "tool_start" in phases and "tool_end" in phases
+            assert [t["name"] for t in state["tool_trace"]] == ["list_models"]
+            assert "思考" in (state["reasoning"] or "")
+        finally:
+            db.close()
+
+    def test_stream_state_requires_master(self, db_session=None):
+        from app.database import SessionLocal
+
+        db = SessionLocal()
+        try:
+            with pytest.raises(ai_assistant.LLMClientConfigError):
+                ai_assistant.start_chat_stream(db, [{"role": "user", "content": "hi"}], None, "no-master")
+        finally:
+            db.close()
+
     def test_tool_error_written_back(self, monkeypatch, db_session=None):
         from app.database import SessionLocal
 
