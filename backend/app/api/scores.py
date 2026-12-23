@@ -117,11 +117,21 @@ def _score_items(db: Session, cases: List[CaseRun]) -> List[dict]:
 
 @scores_router.post("/{case_run_id}/review")
 def review_case(case_run_id: int, payload: ReviewRequest, db: Session = Depends(get_db)):
-    """人工复核：写 human JSON 并按 SPEC 6.8 重算 final_score。"""
+    """人工复核：写 human JSON 并按 SPEC 6.8 重算 final_score。
+
+    支持三维评分（completeness/correctness/process 加权 40/40/20）或整体分（旧版兼容）。
+    """
     if db.get(CaseRun, case_run_id) is None:
         return fail(f"用例不存在: {case_run_id}")
     try:
-        score = scorer.review(case_run_id, payload.score, payload.comment, db=db)
+        try:
+            effective = payload.effective_score
+        except ValueError as exc:
+            return fail(str(exc))
+        score = scorer.review(
+            case_run_id, effective, payload.comment, db=db,
+            dimensions=payload.dimensions_payload,
+        )
     except ValueError as exc:
         return fail(str(exc))
     return ok(score)

@@ -98,7 +98,9 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
   const [modelId, setModelId] = useState("")
   const [concurrency, setConcurrency] = useState("2")
   const [timeoutSeconds, setTimeoutSeconds] = useState("180")
-  const [temperature, setTemperature] = useState(0.7)
+  const [temperature, setTemperature] = useState<number | null>(null)
+  /** 温度开关：false = 不配置（请求不带该参数，用服务端默认）；true = 手动配置 */
+  const [temperatureEnabled, setTemperatureEnabled] = useState(false)
   const [maxTokens, setMaxTokens] = useState("8192")
   const [contextLength, setContextLength] = useState("")
   const [maxOutputTokens, setMaxOutputTokens] = useState("")
@@ -127,7 +129,8 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
     setModelId(model?.model_id ?? "")
     setConcurrency(String(model?.concurrency ?? 2))
     setTimeoutSeconds(String(model?.timeout ?? 180))
-    setTemperature(model?.temperature ?? 0.7)
+    setTemperature(model?.temperature ?? null)
+    setTemperatureEnabled(model?.temperature != null)
     setMaxTokens(String(model?.max_tokens ?? 8192))
     setContextLength(model?.context_length ? String(model.context_length) : "")
     setMaxOutputTokens(model?.max_output_tokens ? String(model.max_output_tokens) : "")
@@ -181,7 +184,8 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
       model_id: modelId.trim(),
       concurrency: Number(concurrency),
       timeout: Number(timeoutSeconds),
-      temperature,
+      // 温度开关关闭 = 不配置（后端语义：请求不带该参数，用服务端默认）
+      temperature: temperatureEnabled ? temperature : null,
       max_tokens: Number(maxTokens),
       // 可选字段：留空传 null（后端语义 = 自动）
       context_length: contextLength.trim() === "" ? null : Number(contextLength),
@@ -203,7 +207,7 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
       model_ids: modelIds,
       concurrency: Number(concurrency),
       timeout: Number(timeoutSeconds),
-      temperature,
+      temperature: temperatureEnabled ? temperature : null,
       max_tokens: Number(maxTokens),
       context_length: contextLength.trim() === "" ? null : Number(contextLength),
       max_output_tokens: maxOutputTokens.trim() === "" ? null : Number(maxOutputTokens),
@@ -495,25 +499,43 @@ export function ModelFormDialog({ open, onOpenChange, model, onSaved }: ModelFor
             </div>
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="model-temperature">温度 temperature</Label>
-            <div className="flex items-center gap-3">
-              {/* 原生 range 滑杆：0-2、步进 0.1，避免为此引入新依赖 */}
-              <input
-                id="model-temperature"
-                type="range"
-                min={0}
-                max={2}
-                step={0.1}
-                value={temperature}
-                onChange={event => setTemperature(Number(event.target.value))}
-                className="h-1.5 w-full cursor-pointer accent-primary"
-              />
-              <span className="w-12 rounded-md border bg-muted px-1 py-0.5 text-center font-mono text-xs">
-                {temperature.toFixed(1)}
-              </span>
+            <div className="flex items-center justify-between">
+              <Label htmlFor="model-temperature">温度 temperature</Label>
+              {/* 开关：关闭 = 不配置（请求不带该参数，用网关/模型服务端默认值） */}
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-muted-foreground">
+                  {temperatureEnabled ? "手动配置" : "不配置（服务端默认）"}
+                </span>
+                <Switch
+                  id="model-temperature-enabled"
+                  checked={temperatureEnabled}
+                  onCheckedChange={checked => setTemperatureEnabled(checked)}
+                  aria-label="是否手动配置温度"
+                />
+              </div>
             </div>
+            {temperatureEnabled && (
+              <div className="flex items-center gap-3">
+                {/* 原生 range 滑杆：0-2、步进 0.1，避免为此引入新依赖 */}
+                <input
+                  id="model-temperature"
+                  type="range"
+                  min={0}
+                  max={2}
+                  step={0.1}
+                  value={temperature ?? 0.7}
+                  onChange={event => setTemperature(Number(event.target.value))}
+                  className="h-1.5 w-full cursor-pointer accent-primary"
+                />
+                <span className="w-12 rounded-md border bg-muted px-1 py-0.5 text-center font-mono text-xs">
+                  {(temperature ?? 0.7).toFixed(1)}
+                </span>
+              </div>
+            )}
             <p className="text-xs text-muted-foreground">
-              网页开发等创意任务推荐 0.7-1.0；追求输出稳定（客观题评测）可降到 0.2-0.5。
+              {temperatureEnabled
+                ? "网页开发等创意任务推荐 0.7-1.0；追求输出稳定（客观题评测）可降到 0.2-0.5。"
+                : "请求不带 temperature 参数，使用网关/模型服务端默认值；打开开关可手动配置。"}
             </p>
           </div>
           <div className="space-y-1.5">

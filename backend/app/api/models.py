@@ -31,12 +31,19 @@ _MODEL_SIMPLE_FIELDS = (
 
 
 def _apply_model_fields(model: ModelConfig, data: dict) -> None:
-    """把请求字段写入 ORM（enabled bool→int，extra dict→JSON 字符串）。"""
+    """把请求字段写入 ORM（enabled bool→int，extra dict→JSON 字符串）。
+
+    temperature / reasoning_effort 均支持传 null 显式清空回「不配置」。
+    """
     for field in _MODEL_SIMPLE_FIELDS:
-        if field == "reasoning_effort":
-            continue  # 单独处理：允许传 null/空串把思考等级清空回「不配置」
+        if field in ("reasoning_effort", "temperature"):
+            continue  # 两者单独处理：允许传 null 把配置清空回「不配置」
         if data.get(field) is not None:
             setattr(model, field, data[field])
+    if "temperature" in data:
+        # None = 不配置（请求不带该参数）；0.0 是合法配置值，勿用 falsy 判断
+        value = data.get("temperature")
+        model.temperature = float(value) if value is not None else None
     if "reasoning_effort" in data:
         value = data.get("reasoning_effort")
         model.reasoning_effort = (str(value).strip() or None) if value is not None else None

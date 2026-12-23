@@ -313,6 +313,10 @@ def _consume_stream(stream: Any, on_delta: Optional[Callable[[str, str], None]] 
             }
             for index, slot in sorted(tool_acc.items())
         ]
+    # 网关异常断流检测：流正常迭代结束但既没有 finish_reason 也没有 usage 末块
+    # ——正常结束必有其一（stop/length + include_usage 末块），两者皆无说明上游连接
+    # 被网关/上游提前切断（观察到的场景：思考输出若干后静默断开，正文 0 字符）。
+    stream_truncated = finish_reason is None and usage is None
     return {
         "content": "".join(content_parts) or None,
         "reasoning": "".join(reasoning_parts) or None,
@@ -322,6 +326,8 @@ def _consume_stream(stream: Any, on_delta: Optional[Callable[[str, str], None]] 
             "completion_tokens": getattr(usage, "completion_tokens", 0) or 0,
         },
         "finish_reason": finish_reason,
+        # True = 流被网关/上游提前切断（本次响应不完整），供调用方给出可读提示
+        "stream_truncated": stream_truncated,
         "raw": None,
     }
 
@@ -396,6 +402,8 @@ def chat(
 
     参数为 None 时回退到 model_cfg 的对应配置；timeout 为总预算，
     内部按 plan_attempts 拆分为单次尝试超时（总等待 ≈ 该预算）。
+    temperature 为 None 且模型配置也未设置（NULL）时，请求不带 temperature
+    参数（使用网关/模型服务端默认值）；显式传 0.0 仍会携带（合法配置值）。
     max_attempts 显式指定尝试次数（如 1 = 单次尝试用满全部预算），
     适合流式长生成：中途失败重试需整段重来，拆分预算反而制造误超时。
     stream=True 时走流式：token 持续流动可避免网关对"长时间无响应"
@@ -416,13 +424,17 @@ def chat(
         per_attempt_timeout = effective_timeout
     else:
         attempts, per_attempt_timeout = plan_attempts(effective_timeout)
+    # 温度：显式传参优先，其次模型配置；两者皆 None = 不配置（请求不带该参数，
+    # 使用网关/模型服务端默认值）。判断用 is None，勿用 falsy（0.0 是合法配置值）。
+    effective_temperature = temperature if temperature is not None else getattr(model_cfg, "temperature", None)
     kwargs: dict = {
         "model": model_cfg.model_id,
         "messages": messages,
-        "temperature": model_cfg.temperature if temperature is None else temperature,
         "max_tokens": model_cfg.max_tokens if max_tokens is None else max_tokens,
         "timeout": per_attempt_timeout,
     }
+    if effective_temperature is not None:
+        kwargs["temperature"] = effective_temperature
     if tools:
         kwargs["tools"] = tools
     if stream:

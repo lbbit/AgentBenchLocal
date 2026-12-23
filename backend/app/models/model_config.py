@@ -25,7 +25,9 @@ class ModelConfig(Base):
     concurrency: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     # 单次请求超时秒
     timeout: Mapped[int] = mapped_column(Integer, default=180, nullable=False)
-    temperature: Mapped[float] = mapped_column(Float, default=0.2, nullable=False)
+    # 温度 temperature：NULL = 不配置（请求不带该参数，用网关/模型服务端默认）；
+    # 0-2 = 手动配置。判断「是否配置」只看是否为 NULL，勿用 falsy 判断（0.0 是合法值）
+    temperature: Mapped[Optional[float]] = mapped_column(Float)
     max_tokens: Mapped[int] = mapped_column(Integer, default=2048, nullable=False)
     # 模型上下文窗口（token 数，如 262144）；NULL = 未知（按 131072 兜底）。
     # 用途：Agent 上下文自动压缩阈值（80%）与 400 超长降档的档位推导

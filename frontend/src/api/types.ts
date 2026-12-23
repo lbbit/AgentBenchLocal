@@ -166,7 +166,8 @@ export interface ModelConfig {
   concurrency: number
   /** 单次请求超时秒 */
   timeout: number
-  temperature: number
+  /** 温度 temperature；null = 不配置（请求不带该参数，用网关/模型服务端默认） */
+  temperature: number | null
   max_tokens: number
   /** 模型上下文窗口（token）；null = 未配置（自动兜底） */
   context_length?: number | null
@@ -189,7 +190,8 @@ export interface ModelUpsertPayload {
   model_id: string
   concurrency?: number
   timeout?: number
-  temperature?: number
+  /** null = 不配置（请求不带该参数） */
+  temperature?: number | null
   max_tokens?: number
   context_length?: number | null
   max_output_tokens?: number | null
@@ -214,7 +216,8 @@ export interface ModelBatchPayload {
   model_ids: string[]
   concurrency?: number
   timeout?: number
-  temperature?: number
+  /** null = 不配置（请求不带该参数） */
+  temperature?: number | null
   max_tokens?: number
   context_length?: number | null
   max_output_tokens?: number | null
@@ -641,6 +644,12 @@ export interface JudgeScore {
 /** 人工复核（scores.human JSON 结构） */
 export interface HumanScore {
   score?: number
+  /** 三维人工分（人工复核对话框按维度打分时记录） */
+  dimensions?: {
+    completeness?: number
+    correctness?: number
+    process?: number
+  } | null
   comment?: string
   reviewed_at?: string
   reviewer?: string
@@ -679,8 +688,12 @@ export interface ScoreRunResult {
 
 /** POST /api/scores/{case_run_id}/review 请求体 */
 export interface ReviewPayload {
-  /** 0-100 */
-  score: number
+  /** 整体人工分 0-100（旧版形态；与三维持性二选一） */
+  score?: number
+  /** 三维人工分（0-100 各维度）：完成度 40% + 正确性 40% + 过程合理性 20% 加权 */
+  completeness?: number
+  correctness?: number
+  process?: number
   comment?: string
 }
 

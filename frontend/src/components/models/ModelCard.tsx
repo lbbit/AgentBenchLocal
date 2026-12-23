@@ -78,7 +78,7 @@ export function ModelCard({
         <p className="text-xs text-muted-foreground">
           并发 <span className="font-mono text-foreground">{model.concurrency}</span>
           {" · "}超时 <span className="font-mono text-foreground">{model.timeout}s</span>
-          {" · "}温度 <span className="font-mono text-foreground">{model.temperature}</span>
+          {" · "}温度 <span className="font-mono text-foreground">{model.temperature != null ? model.temperature : "不配置"}</span>
           {" · "}max_tokens <span className="font-mono text-foreground">{model.max_tokens}</span>
         </p>
         <p className="text-xs text-muted-foreground">

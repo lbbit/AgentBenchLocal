@@ -1,17 +1,19 @@
 /**
  * 评分面板（任务详情 Tab d）：
  * - 执行打分按钮（POST /api/tasks/{id}/score，use_judge 开关控制是否调用裁判模型）
- * - 打分明细表（GET /api/tasks/{id}/scores）：用例 / 客观✓ / 裁判三维分 / 理由 tooltip / 人工分 / final_score
- * - 人工复核 Dialog（0-100 分 + 批注，POST /api/scores/{case_run_id}/review）
+ * - 打分明细表（GET /api/tasks/{id}/scores）：用例 / 模型 / 客观✓ / 裁判三维分 / 理由 / 人工分 / final_score；
+ *   web_dev 用例行内提供「查看网页」按钮（Dialog 内嵌 iframe 直览成品，便于人工评分参考）
+ * - 人工复核 Dialog：三维评分（完成度/正确性/过程合理性，各 0-100，附简要参考标准），
+ *   总分自动按 40/40/20 加权计算；提交 POST /api/scores/{case_run_id}/review
  *
  * 打分接口为同步执行（裁判串行调用，240s 时间预算），期间按钮禁用；
  * 404 兜底提示保留（后端未部署打分路由时给出明确指引而非笼统报错）。
  */
-import { Info, Loader2, Scale, SquarePen } from "lucide-react"
-import { useCallback, useEffect, useState } from "react"
+import { ExternalLink, Info, Loader2, Scale, SquarePen } from "lucide-react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 
 import { ApiError } from "@/api/client"
-import { listTaskScores, reviewScore, runScoring } from "@/api/endpoints"
+import { listTaskScores, reviewScore, runScoring, webdevWorkHtmlUrl } from "@/api/endpoints"
 import type { Page, TaskScoreItem } from "@/api/types"
 import { EmptyStateCard } from "@/components/shared/display"
 import { Pagination } from "@/components/shared/Pagination"
@@ -42,6 +44,30 @@ import { toast } from "@/components/ui/use-toast"
 import { CorrectMark } from "@/components/tasks/taskMeta"
 
 const SCORES_PAGE_SIZE = 20
+
+/** 人工复核三维维度定义：键 / 名称 / 权重 / 简要参考标准（统一打分口径） */
+const REVIEW_DIMENSIONS = [
+  {
+    key: "completeness",
+    label: "完成度",
+    weight: 40,
+    hint: "题目要求的功能点/答案要点都做到了吗？有没有遗漏或未实现的部分？",
+  },
+  {
+    key: "correctness",
+    label: "正确性",
+    weight: 40,
+    hint: "结果/答案对不对？数值、代码可运行性、事实性内容是否正确？",
+  },
+  {
+    key: "process",
+    label: "过程合理性",
+    weight: 20,
+    hint: "步骤是否清晰高效？有没有大量无效尝试、绕路或冗余操作？",
+  },
+] as const
+
+type ReviewDimensionKey = (typeof REVIEW_DIMENSIONS)[number]["key"]
 
 /** 判定是否为「接口未部署」（HTTP 404） */
 function isNotFound(err: unknown): boolean {
@@ -87,9 +113,26 @@ export function ScorePanel({ taskId, caseLabels }: ScorePanelProps) {
 
   // 人工复核对话框状态
   const [reviewTarget, setReviewTarget] = useState<TaskScoreItem | null>(null)
-  const [reviewScoreValue, setReviewScoreValue] = useState("80")
+  /** 三维人工分（0-100 字符串承载输入中间态） */
+  const [reviewDims, setReviewDims] = useState<Record<ReviewDimensionKey, string>>({
+    completeness: "",
+    correctness: "",
+    process: "",
+  })
   const [reviewComment, setReviewComment] = useState("")
   const [reviewSubmitting, setReviewSubmitting] = useState(false)
+  /** web_dev 成品预览：当前查看的用例（null = 关闭） */
+  const [previewTarget, setPreviewTarget] = useState<TaskScoreItem | null>(null)
+
+  /** 三维分加权总分（40/40/20）；任一维度未填返回 null */
+  const reviewTotal = useMemo(() => {
+    const values = REVIEW_DIMENSIONS.map(d => reviewDims[d.key])
+    if (values.some(v => v.trim() === "" || !Number.isFinite(Number(v)))) {
+      return null
+    }
+    const [c, r, p] = values.map(Number)
+    return Math.round((0.4 * c + 0.4 * r + 0.2 * p) * 10) / 10
+  }, [reviewDims])
 
   const loadScores = useCallback(
     async (page: number) => {
@@ -146,23 +189,31 @@ export function ScorePanel({ taskId, caseLabels }: ScorePanelProps) {
     }
   }
 
-  /** 提交人工复核 */
+  /** 提交人工复核（三维加权分） */
   const handleReview = async () => {
     if (!reviewTarget) {
       return
     }
-    const value = Number(reviewScoreValue)
-    if (!Number.isFinite(value) || value < 0 || value > 100) {
-      toast({ variant: "destructive", title: "分数需在 0-100 之间" })
-      return
+    // 三维分输入校验：全部填写且在 0-100
+    const dims: Record<string, number> = {}
+    for (const d of REVIEW_DIMENSIONS) {
+      const raw = reviewDims[d.key].trim()
+      const value = Number(raw)
+      if (raw === "" || !Number.isFinite(value) || value < 0 || value > 100) {
+        toast({ variant: "destructive", title: `${d.label}分数需为 0-100 之间的数字` })
+        return
+      }
+      dims[d.key] = value
     }
     setReviewSubmitting(true)
     try {
       await reviewScore(reviewTarget.case_run_id, {
-        score: Math.round(value),
+        completeness: dims.completeness,
+        correctness: dims.correctness,
+        process: dims.process,
         comment: reviewComment.trim() || undefined,
       })
-      toast({ title: "人工复核已提交", description: "final_score 将按人工分权重重算" })
+      toast({ title: "人工复核已提交", description: "final_score 将按「客观 30% + 人工 70%」重算" })
       setReviewTarget(null)
       await loadScores(scoresPage)
     } catch {
@@ -230,6 +281,7 @@ export function ScorePanel({ taskId, caseLabels }: ScorePanelProps) {
               <TableHeader>
                 <TableRow>
                   <TableHead className="pl-4">用例</TableHead>
+                  <TableHead>模型</TableHead>
                   <TableHead>客观</TableHead>
                   <TableHead>裁判三维分</TableHead>
                   <TableHead>理由</TableHead>
@@ -252,6 +304,11 @@ export function ScorePanel({ taskId, caseLabels }: ScorePanelProps) {
                             caseLabels[score.case_run_id] ??
                             `用例 #${score.case_run_id}`}
                         </p>
+                      </TableCell>
+                      <TableCell>
+                        <span className="max-w-[120px] truncate text-xs" title={score.model_name ?? undefined}>
+                          {score.model_name ?? <span className="text-muted-foreground">—</span>}
+                        </span>
                       </TableCell>
                       <TableCell>
                         {/* objective.is_correct：true/1=对，false/0=错，其余=无法判分 */}
@@ -291,12 +348,29 @@ export function ScorePanel({ taskId, caseLabels }: ScorePanelProps) {
                         {score.final_score ?? "—"}
                       </TableCell>
                       <TableCell className="pr-4 text-right">
+                        {/* web_dev 用例：行内直览成品网页（人工评分快速参考，免去翻页查找） */}
+                        {score.question_category === "web_dev" && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => setPreviewTarget(score)}
+                            title="查看网页成品效果"
+                          >
+                            <ExternalLink aria-hidden="true" />
+                            查看网页
+                          </Button>
+                        )}
                         <Button
                           variant="ghost"
                           size="sm"
                           onClick={() => {
                             setReviewTarget(score)
-                            setReviewScoreValue(String(score.human?.score ?? 80))
+                            // 回填已保存的三维分（无则留空，由评分者统一按标准打分）
+                            setReviewDims({
+                              completeness: String(score.human?.dimensions?.completeness ?? ""),
+                              correctness: String(score.human?.dimensions?.correctness ?? ""),
+                              process: String(score.human?.dimensions?.process ?? ""),
+                            })
                             setReviewComment(score.human?.comment ?? "")
                           }}
                         >
@@ -320,7 +394,7 @@ export function ScorePanel({ taskId, caseLabels }: ScorePanelProps) {
         </>
       )}
 
-      {/* 人工复核对话框 */}
+      {/* 人工复核对话框：三维评分 + 简要参考标准，总分自动按 40/40/20 加权 */}
       <Dialog
         open={reviewTarget !== null}
         onOpenChange={open => {
@@ -329,26 +403,51 @@ export function ScorePanel({ taskId, caseLabels }: ScorePanelProps) {
           }
         }}
       >
-        <DialogContent className="max-w-md">
+        <DialogContent className="max-w-lg">
           <DialogHeader>
-            <DialogTitle>人工复核</DialogTitle>
+            <DialogTitle>人工复核 · 三维评分</DialogTitle>
             <DialogDescription>
-              对用例 #{reviewTarget?.case_run_id ?? ""} 给出 0-100 的人工评分与批注；
-              提交后 final_score 将按「客观 30% + 人工 70%」重算。
+              用例 #{reviewTarget?.case_run_id ?? ""}
+              {reviewTarget?.model_name ? ` · ${reviewTarget.model_name}` : ""}
+              ；各维度 0-100 分，总分自动按权重计算；提交后 final_score 按「客观 30% + 人工 70%」重算。
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="review-score">人工评分（0-100）</Label>
-              <Input
-                id="review-score"
-                type="number"
-                min={0}
-                max={100}
-                value={reviewScoreValue}
-                onChange={event => setReviewScoreValue(event.target.value)}
-              />
+            {/* 三维评分：每维度附简要参考标准，统一打分口径 */}
+            {REVIEW_DIMENSIONS.map(d => (
+              <div key={d.key} className="space-y-1.5 rounded-lg border p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <Label htmlFor={`review-${d.key}`} className="font-medium">
+                    {d.label}
+                    <span className="ml-1.5 text-xs font-normal text-muted-foreground">
+                      （权重 {d.weight}%）
+                    </span>
+                  </Label>
+                  <Input
+                    id={`review-${d.key}`}
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={reviewDims[d.key]}
+                    onChange={event =>
+                      setReviewDims(prev => ({ ...prev, [d.key]: event.target.value }))
+                    }
+                    className="h-8 w-24 text-right tabular-nums"
+                    placeholder="0-100"
+                  />
+                </div>
+                <p className="text-xs leading-relaxed text-muted-foreground">{d.hint}</p>
+              </div>
+            ))}
+
+            {/* 自动计算的总分（只读展示） */}
+            <div className="flex items-center justify-between rounded-lg border border-primary/30 bg-primary/5 px-3 py-2.5">
+              <span className="text-sm font-medium">总分（自动计算）</span>
+              <span className="text-lg font-semibold tabular-nums">
+                {reviewTotal != null ? reviewTotal : <span className="text-sm text-muted-foreground">填写三个维度后自动计算</span>}
+              </span>
             </div>
+
             <div className="space-y-2">
               <Label htmlFor="review-comment">批注（可选）</Label>
               <Textarea
@@ -364,11 +463,48 @@ export function ScorePanel({ taskId, caseLabels }: ScorePanelProps) {
             <Button variant="outline" disabled={reviewSubmitting} onClick={() => setReviewTarget(null)}>
               取消
             </Button>
-            <Button disabled={reviewSubmitting} onClick={() => void handleReview()}>
+            <Button disabled={reviewSubmitting || reviewTotal == null} onClick={() => void handleReview()}>
               {reviewSubmitting && <Loader2 className="animate-spin" aria-hidden="true" />}
               提交复核
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* web_dev 成品网页预览对话框（人工评分快速参考） */}
+      <Dialog
+        open={previewTarget !== null}
+        onOpenChange={open => {
+          if (!open) {
+            setPreviewTarget(null)
+          }
+        }}
+      >
+        <DialogContent className="flex h-[88vh] w-[90vw] max-w-[90vw] flex-col p-4">
+          <DialogHeader className="shrink-0">
+            <DialogTitle className="flex items-center gap-2 text-base">
+              网页成品预览
+              <span className="text-sm font-normal text-muted-foreground">
+                用例 #{previewTarget?.case_run_id ?? ""}
+                {previewTarget?.model_name ? ` · ${previewTarget.model_name}` : ""}
+                {previewTarget?.question_title ? ` · ${previewTarget.question_title}` : ""}
+              </span>
+            </DialogTitle>
+            <DialogDescription>
+              结合成品效果在「人工复核」中按三维标准打分；成品 HTML 为 Agent 实际产出。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="min-h-0 flex-1 overflow-hidden rounded-md border bg-white">
+            {previewTarget && (
+              <iframe
+                key={`score-preview-${previewTarget.case_run_id}`}
+                src={webdevWorkHtmlUrl(previewTarget.case_run_id)}
+                title="网页成品预览"
+                className="h-full w-full border-0"
+                sandbox="allow-scripts allow-forms allow-popups allow-pointer-lock"
+              />
+            )}
+          </div>
         </DialogContent>
       </Dialog>
     </div>

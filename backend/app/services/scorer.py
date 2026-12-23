@@ -494,11 +494,14 @@ def _score_one_case(db: Session, case: CaseRun, question: Optional[Question],
 
 
 def review(case_run_id: int, score: float, comment: Optional[str] = None,
-           reviewer: Optional[str] = None, db: Optional[Session] = None) -> dict:
+           reviewer: Optional[str] = None, db: Optional[Session] = None,
+           dimensions: Optional[Dict[str, float]] = None) -> dict:
     """人工复核：写 human JSON 并按 SPEC 6.8 重算 final_score。
 
     评分记录不存在时先补建 objective（复核早于打分的场景）。
     score 超出 0-100 或用例不存在抛 ValueError。
+    dimensions：三维人工分 {completeness, correctness, process}（0-100），
+    写入 human.dimensions 供按维度统计；score 应为调用方按权重算好的加权值。
     """
     if isinstance(score, bool) or not isinstance(score, (int, float)) or not (0 <= score <= 100):
         raise ValueError("人工评分必须在 0-100 之间")
@@ -519,6 +522,8 @@ def review(case_run_id: int, score: float, comment: Optional[str] = None,
             "reviewed_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
             "reviewer": reviewer,
         }
+        if dimensions:
+            human["dimensions"] = dimensions
         final_score = compute_final_score(objective, judge, human)
         row = _upsert_score(db, case, objective, judge, human, final_score, row)
         db.commit()

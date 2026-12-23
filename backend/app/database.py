@@ -100,5 +100,53 @@ def _ensure_schema_upgrades(target_engine=None):
             if "reasoning_effort" not in model_columns:
                 conn.execute(text("ALTER TABLE model_configs ADD COLUMN reasoning_effort TEXT"))
                 logger.info("已迁移: model_configs 表补充 reasoning_effort 列")
+        # 迭代升级：temperature 列改为可空（NULL = 不配置，请求不带该参数用服务端默认）。
+        # SQLite 不能 ALTER 改列约束，采用标准重建表：rename → create → copy → drop。
+        if model_columns:
+            temp_info = next(
+                (r for r in conn.execute(text("PRAGMA table_info(model_configs)")) if r[1] == "temperature"),
+                None,
+            )
+            if temp_info is not None and temp_info[3] == 1:  # notnull 标志位 = 1
+                logger.info("开始迁移: model_configs.temperature 改为可空（NULL = 不配置）")
+                conn.execute(text("ALTER TABLE model_configs RENAME TO model_configs_old_tmp"))
+                conn.execute(text("""
+                    CREATE TABLE model_configs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL,
+                        base_url TEXT NOT NULL,
+                        api_key TEXT,
+                        model_id TEXT NOT NULL,
+                        enabled INTEGER NOT NULL DEFAULT 1,
+                        concurrency INTEGER NOT NULL DEFAULT 2,
+                        timeout INTEGER NOT NULL DEFAULT 180,
+                        temperature REAL,
+                        max_tokens INTEGER NOT NULL DEFAULT 2048,
+                        context_length INTEGER,
+                        max_output_tokens INTEGER,
+                        reasoning_effort TEXT,
+                        extra TEXT,
+                        status TEXT DEFAULT 'unknown',
+                        last_test_at DATETIME,
+                        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+                    )
+                """))
+                conn.execute(text("""
+                    INSERT INTO model_configs
+                        (id, name, base_url, api_key, model_id, enabled, concurrency, timeout,
+                         temperature, max_tokens, context_length, max_output_tokens,
+                         reasoning_effort, extra, status, last_test_at, created_at)
+                    SELECT id, name, base_url, api_key, model_id, enabled, concurrency, timeout,
+                         temperature, max_tokens, context_length, max_output_tokens,
+                         reasoning_effort, extra, status, last_test_at, created_at
+                    FROM model_configs_old_tmp
+                """))
+                conn.execute(text("DROP TABLE model_configs_old_tmp"))
+                # rename 时唯一索引跟随旧表被 DROP 掉了，重建（IF NOT EXISTS 幂等）
+                conn.execute(text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_model_configs_name "
+                    "ON model_configs (name)"
+                ))
+                logger.info("已迁移: model_configs.temperature 现为可空（NULL = 不配置）")
         for name, ddl in _EXTRA_INDEXES:
             conn.execute(text(ddl))
