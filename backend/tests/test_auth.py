@@ -215,16 +215,13 @@ class TestResendMessage:
                            json={"turn_index": 1, "model_config_id": model_id})
         body = resp.json()
         assert body["code"] == 0
-        # 等待后台线程结束（模型不可达会快速失败）
+        # 等待后台线程结束（模型不可达会快速失败；条目可能被清理返回 None）
         import time
 
         deadline = time.time() + 10
         while time.time() < deadline:
-            state = body["data"]["live"]
-            if state and state["status"] == "done":
-                break
             live = client.get(f"/api/chat/sessions/{session_id}/live").json()["data"]
-            if live and live["status"] == "done":
+            if live is None or live["status"] == "done":
                 break
             time.sleep(0.2)
         # 旧回复已被删除，新回复（error 内容）已落库

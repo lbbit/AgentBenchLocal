@@ -377,7 +377,8 @@ function ChatColumn({
   items: ChatMessage[]
   liveEntry?: ChatLiveModel
   pendingUser: string | null
-  /** 重新回答：助手气泡触发 (turnIndex, 该模型 id)；user 气泡触发该轮全部模型重发 */
+  /** 重新回答：助手气泡触发 (turnIndex, 该模型 id)；user 气泡触发该轮全部模型重发。
+   * 仅该模型列自己的流进行中才禁用（resendingIds），其它模型重答互不影响。 */
   onResend?: (turnIndex: number, target: number | "all") => void
   resendDisabled?: boolean
 }) {
@@ -661,49 +662,62 @@ export default function MultiChatPage() {
 
   /** 轮询 live 状态开关值（需在 handleResend 之前声明：useCallback 依赖数组渲染期求值） */
   const liveRunning = live?.status === "running"
-  /** 瞬时状态 ref：供 handleResend 读取而不进入依赖数组（避免引用随轮询抖动使 memo 失效） */
-  const busyRef = useRef(false)
-  busyRef.current = sending || liveRunning
+  /** 正在重答的模型 id 集合（并行重答互不影响：同一模型重复点击才拦截） */
+  const [resendingIds, setResendingIds] = useState<number[]>([])
+  const resendingIdsRef = useRef<number[]>([])
+  resendingIdsRef.current = resendingIds
   /** 会话模型列表 ref（detail 变化时同步；handleResend 读 ref 不进依赖） */
   const modelIdsRef = useRef<number[]>([])
   useEffect(() => {
     modelIdsRef.current = detail?.model_ids ?? []
   }, [detail])
 
-  /** 重新回答：助手气泡 → 单模型重答；user 气泡 → 该轮全部模型重发（"all"）。
+  /** 重新回答：助手气泡 → 单模型重答（各模型互相独立，可同时多个并行）；
+   * user 气泡 → 该轮全部模型重发（"all"）。
    * useCallback 固定引用：MessageBubble/ChatColumn 是 memo 组件，传入新函数引用
    * 会使 memo 失效 → 每 400ms 轮询导致所有历史气泡重渲染（闪烁）。
    * 瞬时忙态与模型列表从 ref 读取，依赖只保留稳定值（activeId 与 load 回调）。 */
   const handleResend = useCallback(async (turnIndex: number, modelConfigId: number | "all") => {
-    if (activeId == null || busyRef.current) return
-    setSending(true)
+    if (activeId == null) return
+    const targets =
+      modelConfigId === "all"
+        ? modelIdsRef.current.filter(id => !resendingIdsRef.current.includes(id))
+        : [modelConfigId]
+    if (targets.length === 0) return
+    if (modelConfigId !== "all" && resendingIdsRef.current.includes(modelConfigId)) return
+    setResendingIds(prev => [...prev, ...targets])
     try {
       if (modelConfigId === "all") {
-        // 该轮全部模型重发：逐个触发重答（后端各自删除旧回复并重新生成）
-        for (const modelId of modelIdsRef.current) {
+        // 该轮全部模型重发：逐个触发（后端各模型独立流式，天然并行）
+        for (const modelId of targets) {
           await resendChatMessage(activeId, turnIndex, modelId)
         }
-        // 等待最后一个模型的 live 完成
-        const deadline = Date.now() + 5 * 60 * 1000
-        for (;;) {
-          const state = await getChatLive(activeId)
-          if (!state || state.status === "done") break
-          setLive(prev => mergeLiveState(prev, state))
-          if (Date.now() >= deadline) break
-          await new Promise(resolve => window.setTimeout(resolve, 500))
-        }
-        setLive(null)
       } else {
         await resendChatMessage(activeId, turnIndex, modelConfigId)
-        const resp = await getChatLive(activeId)
-        if (resp) setLive(resp)
+      }
+      // 立刻拉一次 live 让对应列进入流式展示；后续增量由全局轮询 effect 持续更新
+      const state = await getChatLive(activeId)
+      if (state) setLive(prev => mergeLiveState(prev, state))
+      await loadSessions()
+      // 等待本次触发的模型全部结束再刷新详情（轮询 effect 会先实时展示增量）
+      const deadline = Date.now() + 10 * 60 * 1000
+      for (;;) {
+        const current = await getChatLive(activeId)
+        if (!current) break
+        setLive(prev => mergeLiveState(prev, current))
+        const stillRunning = current.models.some(
+          m => targets.includes(m.model_config_id) &&
+            (m.status === "pending" || m.status === "streaming")
+        )
+        if (!stillRunning || Date.now() >= deadline) break
+        await new Promise(resolve => window.setTimeout(resolve, 500))
       }
       await loadDetail(activeId)
       await loadSessions()
     } catch {
       // interceptor toast
     } finally {
-      setSending(false)
+      setResendingIds(prev => prev.filter(id => !targets.includes(id)))
     }
   }, [activeId, loadDetail, loadSessions])
 
@@ -993,6 +1007,11 @@ export default function MultiChatPage() {
                 >
                   {columnsData.map(({ model, items }) => {
                     const liveEntry = liveByModel.get(model.id)
+                    const columnBusy =
+                      liveEntry?.status === "pending" || liveEntry?.status === "streaming"
+                    // 仅该模型列自己在生成（正常流或被重答）时禁用本列的重答按钮
+                    const columnResendDisabled =
+                      columnBusy || resendingIds.includes(model.id)
                     return (
                       <ChatColumn
                         key={model.id}
@@ -1001,7 +1020,7 @@ export default function MultiChatPage() {
                         liveEntry={liveEntry}
                         pendingUser={pendingUser}
                         onResend={handleResend}
-                        resendDisabled={sending || liveRunning}
+                        resendDisabled={columnResendDisabled}
                       />
                     )
                   })}

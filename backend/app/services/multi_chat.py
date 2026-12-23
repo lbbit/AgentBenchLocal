@@ -249,7 +249,9 @@ def _call_one(model: ModelConfig, messages: List[dict], eff: Dict[str, Any]) -> 
 #                     "models": {"<model_config_id>": {model_config_id, model_name,
 #                        content, reasoning, status, error, duration_ms, completion_tokens}}}}
 # 仅存于进程内存（前端轮询 GET /api/chat/sessions/{id}/live 读取），落库仍走 chat_messages。
-_LIVE: Dict[int, dict] = {}
+# 结构：{session_id: {"<model_config_id>": {"turn_index": int, "started_at": str, ...entry字段}}}
+# 每个模型独立一条：互不影响，可同时多个模型各自重答。
+_LIVE: Dict[int, Dict[str, dict]] = {}
 _LIVE_LOCK = threading.Lock()
 # 流式输出状态：pending(未开始) / streaming(收到增量) / done / error
 _LIVE_MODEL_PENDING = "pending"
@@ -259,17 +261,26 @@ _LIVE_MODEL_ERROR = "error"
 
 
 def get_live_state(session_id: int) -> Optional[dict]:
-    """取某会话当前轮的实时流式状态（无则 None）。"""
+    """取某会话当前所有进行中的实时流式状态。
+
+    返回 {status: "running"|"done", models: [entry, ...], turn_index: 该批中最小轮次}；
+    无任何进行中的模型时返回 None（前端据此判断本轮全部结束）。
+    每个模型独立一条：并行聊天中不同模型可同时各自重答。
+    """
     with _LIVE_LOCK:
-        state = _LIVE.get(session_id)
-        if state is None:
+        per_model = _LIVE.get(session_id)
+        if not per_model:
             return None
-        # 深拷贝快照，避免调用方序列化时被后台线程改写（浅拷贝再拼装即可）
+        entries = [dict(entry) for entry in per_model.values()]
+        if not entries:
+            return None
+        running = any(e.get("status") in (_LIVE_MODEL_PENDING, _LIVE_MODEL_STREAMING) for e in entries)
+        turn_indexes = [e.get("turn_index") for e in entries if e.get("turn_index") is not None]
         return {
-            "turn_index": state.get("turn_index"),
-            "status": state.get("status"),
-            "started_at": state.get("started_at"),
-            "models": [dict(entry) for entry in state.get("models", {}).values()],
+            "status": "running" if running else "done",
+            "turn_index": min(turn_indexes) if turn_indexes else None,
+            "started_at": min((e.get("started_at") or "") for e in entries),
+            "models": entries,
         }
 
 
@@ -279,12 +290,17 @@ def clear_live_state(session_id: int) -> None:
 
 
 def _new_live_state(turn_index: int, model_entries: List[dict]) -> dict:
-    """构造一轮的初始 live 状态（所有模型 pending、空内容）。"""
+    """构造一轮的初始 live 状态（所有模型 pending、空内容）。
+
+    兼容旧结构：外层为按模型 id 的字典，每条 entry 自带 turn_index。
+    """
     return {
-        "turn_index": turn_index,
-        "status": "running",
-        "started_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
-        "models": {str(e["model_config_id"]): e for e in model_entries},
+        str(e["model_config_id"]): {
+            **e,
+            "turn_index": turn_index,
+            "started_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
+        }
+        for e in model_entries
     }
 
 
@@ -301,9 +317,14 @@ def start_message(db: Session, session_id: int, content: str,
     text = (content or "").strip()
     if not text:
         raise ValueError("消息内容不能为空")
+    # 新一轮发送要求该会话没有仍在进行的模型流（重答也是流）；
+    # 单模型重答之间互相独立（见 resend_message），不在这里拦截。
     with _LIVE_LOCK:
-        state = _LIVE.get(session_id)
-        if state is not None and state.get("status") == "running":
+        per_model = _LIVE.get(session_id)
+        if per_model and any(
+            e.get("status") in (_LIVE_MODEL_PENDING, _LIVE_MODEL_STREAMING)
+            for e in per_model.values()
+        ):
             raise ValueError("上一轮回答还在进行中，请稍候")
     if params is not None:
         session.params = json.dumps(params, ensure_ascii=False)
@@ -352,7 +373,9 @@ def start_message(db: Session, session_id: int, content: str,
         for mid in model_ids
     ]
     with _LIVE_LOCK:
-        _LIVE[session_id] = _new_live_state(turn_index, model_entries)
+        # 合并写入：保留其它模型仍在进行的流（如独立重答），不整条覆盖
+        per_model = _LIVE.setdefault(session_id, {})
+        per_model.update(_new_live_state(turn_index, model_entries))
 
     # 快照：后台线程自建 SessionLocal，不复用请求会话（history 转成纯 dict，避免 ORM 对象跨线程）
     history_snapshot = [
@@ -382,14 +405,15 @@ def start_message(db: Session, session_id: int, content: str,
 
 def _stream_one_model(model: Optional[ModelConfig], model_id: int, messages: List[dict],
                       eff: Dict[str, Any], session_id: int) -> dict:
-    """在后台线程里流式调用一个模型：增量写 _LIVE[session_id].models[model_id]。"""
+    """在后台线程里流式调用一个模型：增量写 _LIVE[session_id][str(model_id)]。"""
     started = time.monotonic()
 
     def _update(**fields) -> None:
         with _LIVE_LOCK:
-            state = _LIVE.get(session_id)
-            if state and str(model_id) in state["models"]:
-                state["models"][str(model_id)].update(fields)
+            per_model = _LIVE.get(session_id)
+            entry = per_model.get(str(model_id)) if per_model else None
+            if entry is not None:
+                entry.update(fields)
 
     if model is None:
         _update(status=_LIVE_MODEL_ERROR, error=f"模型不存在: {model_id}")
@@ -398,10 +422,8 @@ def _stream_one_model(model: Optional[ModelConfig], model_id: int, messages: Lis
 
     def on_delta(delta: str, kind: str) -> None:
         with _LIVE_LOCK:
-            state = _LIVE.get(session_id)
-            if not state:
-                return
-            entry = state["models"].get(str(model_id))
+            per_model = _LIVE.get(session_id)
+            entry = per_model.get(str(model_id)) if per_model else None
             if entry is None:
                 return
             # 首个增量到达时间（相对本轮开始，毫秒）——用于前端计算实时生成速度
@@ -476,10 +498,21 @@ def _run_turn_stream(session_id: int, turn_index: int, snapshot: dict) -> None:
     except Exception:  # noqa: BLE001 后台线程异常只记日志，避免影响前端轮询
         logger.exception("multi-chat 流式轮次后台线程异常 session=%s", session_id)
     finally:
+        # 该批模型的条目状态已由 _update 维护（done/error）；全部终态后从 live 清除，
+        # 使 get_live_state 返回 None → 前端轮询自然结束，不影响其它仍在进行的模型。
         with _LIVE_LOCK:
-            state = _LIVE.get(session_id)
-            if state is not None:
-                state["status"] = "done"
+            per_model = _LIVE.get(session_id)
+            if per_model:
+                terminal = {str(mid) for mid in model_ids}
+                finished = all(
+                    per_model[key].get("status") in (_LIVE_MODEL_DONE, _LIVE_MODEL_ERROR)
+                    for key in terminal if key in per_model
+                )
+                if finished:
+                    for key in terminal:
+                        per_model.pop(key, None)
+                    if not per_model:
+                        _LIVE.pop(session_id, None)
         db.close()
 
 
@@ -521,10 +554,12 @@ def resend_message(db: Session, session_id: int, turn_index: int,
     if model is None:
         raise ValueError(f"模型不存在: {model_config_id}")
 
+    # 只拦截同一模型的重复重答（该模型仍在流式输出中）；其它模型的重答互不影响
     with _LIVE_LOCK:
-        state = _LIVE.get(session_id)
-        if state is not None and state.get("status") == "running":
-            raise ValueError("上一轮回答还在进行中，请稍候")
+        per_model = _LIVE.get(session_id)
+        existing = per_model.get(str(model_config_id)) if per_model else None
+        if existing is not None and existing.get("status") in (_LIVE_MODEL_PENDING, _LIVE_MODEL_STREAMING):
+            raise ValueError("该模型的上一条回复还在生成中，请稍候")
 
     # 该轮 user 消息必须存在
     user_msg = (
@@ -588,13 +623,12 @@ def resend_message(db: Session, session_id: int, turn_index: int,
         }
     ]
     with _LIVE_LOCK:
-        # live 状态 turn_index 保持被重答的轮次；新增 resent 标记（前端可区分展示）
-        _LIVE[session_id] = {
+        # 合并写入：不影响其它模型各自独立进行中的重答流
+        per_model = _LIVE.setdefault(session_id, {})
+        per_model[str(model_config_id)] = {
+            **model_entries[0],
             "turn_index": turn_index,
-            "status": "running",
             "started_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
-            "resent": True,
-            "models": {str(model_config_id): model_entries[0]},
         }
 
     thread = threading.Thread(
