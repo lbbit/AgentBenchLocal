@@ -461,11 +461,7 @@ function ChatColumn({
                   <MessageBubble
                     key={msg.id}
                     message={msg}
-                    onResend={
-                      onResend
-                        ? (turnIndex, modelConfigId) => onResend(turnIndex, modelConfigId)
-                        : undefined
-                    }
+                    onResend={onResend}
                     resendDisabled={resendDisabled}
                   />
                 ))}
@@ -663,14 +659,28 @@ export default function MultiChatPage() {
     }
   }
 
-  /** 重新回答：助手气泡 → 单模型重答；user 气泡 → 该轮全部模型重发（"all"） */
-  const handleResend = async (turnIndex: number, modelConfigId: number | "all") => {
-    if (activeId == null || liveRunning || sending) return
+  /** 轮询 live 状态开关值（需在 handleResend 之前声明：useCallback 依赖数组渲染期求值） */
+  const liveRunning = live?.status === "running"
+  /** 瞬时状态 ref：供 handleResend 读取而不进入依赖数组（避免引用随轮询抖动使 memo 失效） */
+  const busyRef = useRef(false)
+  busyRef.current = sending || liveRunning
+  /** 会话模型列表 ref（detail 变化时同步；handleResend 读 ref 不进依赖） */
+  const modelIdsRef = useRef<number[]>([])
+  useEffect(() => {
+    modelIdsRef.current = detail?.model_ids ?? []
+  }, [detail])
+
+  /** 重新回答：助手气泡 → 单模型重答；user 气泡 → 该轮全部模型重发（"all"）。
+   * useCallback 固定引用：MessageBubble/ChatColumn 是 memo 组件，传入新函数引用
+   * 会使 memo 失效 → 每 400ms 轮询导致所有历史气泡重渲染（闪烁）。
+   * 瞬时忙态与模型列表从 ref 读取，依赖只保留稳定值（activeId 与 load 回调）。 */
+  const handleResend = useCallback(async (turnIndex: number, modelConfigId: number | "all") => {
+    if (activeId == null || busyRef.current) return
     setSending(true)
     try {
       if (modelConfigId === "all") {
         // 该轮全部模型重发：逐个触发重答（后端各自删除旧回复并重新生成）
-        for (const modelId of detail?.model_ids ?? []) {
+        for (const modelId of modelIdsRef.current) {
           await resendChatMessage(activeId, turnIndex, modelId)
         }
         // 等待最后一个模型的 live 完成
@@ -695,10 +705,9 @@ export default function MultiChatPage() {
     } finally {
       setSending(false)
     }
-  }
+  }, [activeId, loadDetail, loadSessions])
 
   /** 轮询 live 状态（当轮进行中）直到 done，然后重新加载会话详情 */
-  const liveRunning = live?.status === "running"
   useEffect(() => {
     if (activeId == null || !liveRunning) return
     let cancelled = false
