@@ -59,6 +59,7 @@ cd backend && .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8
 1. **网关思考字段不统一**：主流是 `delta.reasoning_content`，但 GLM 中转（gx_GLM-5.3-Flash）用 `delta.reasoning`，且 openai SDK 会把未知字段放进 `model_extra`。**统一走 `llm_client._extract_reasoning()`**（两字段 + `model_extra` 都查），别再写 `getattr(delta, "reasoning_content", None)`。
 2. **流式不流式看 `finish_reason`**：思考型模型把思考 token 也算进 `max_tokens`，`reasoning_effort=high` + `max_tokens` 偏小时会「只有思考没有正文」，前端看起来像卡死/空回复——这不是前端 bug，调大 `max_tokens` 或降思考等级即可。
 3. **流式 UI 的闪烁**：`getChatLive` 轮询每 400ms 返回新对象，直接 `setLive` 会让所有列重渲染（mermaid / iframe 狂闪）。已用两层防护：① `MultiChat.tsx` 的 `mergeLiveState()` 复用未变的模型条目引用；② `MarkdownView` 的 `streaming` 属性 + mermaid/html 的 800ms 防抖 + iframe 稳定 key。**加新的轮询状态时同样做值比较，别无条件 setState**。
+   - **给 memo 组件传回调必须 useCallback 固定引用，且不能在中间再包一层内联箭头函数**（每次渲染新引用 = memo 全部失效 = 全列闪烁）。瞬时状态（sending/liveRunning 等随轮询抖动的值）用 ref 读取，不要进 useCallback 依赖数组；注意依赖数组渲染期立即求值，被引用的 const 必须先声明（TDZ）。
 4. **不要把 `MarkdownView` 静态引入全局布局**：会把首屏 bundle 从 ~320KB 撑到 ~519KB。AI 助手侧要用 `LazyMarkdown`（React.lazy）延后加载。
 5. **工具/函数定义顺序**：Python 模块级字典若直接引用同文件后面的函数会 `NameError`。`ai_assistant._TOOL_TABLE_NAMES` 存名字，`_execute_tool` 用 `globals()` 惰性解析；新增工具照此办理。
 6. **SQLite + 后台线程**：后台线程（调度器 / 聊天轮次 / AI 流式）必须自建 `SessionLocal()`，不能复用请求的 `db`；跨线程数据先转纯 dict 快照（`start_message` / `start_chat_stream` 都这么做）。
