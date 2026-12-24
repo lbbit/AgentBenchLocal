@@ -176,6 +176,7 @@ agentbench-local/
 | Web Agent 内置任务 | Web Agent | 5 环境 | 客观校验点 + 主观评分 |
 | 前端开发内置提示词 | 前端开发 | 16 题 | 客观门槛 + 五维 Rubric |
 | 前端开发爬取提示词 | 前端开发 | 按需 | 同上 |
+| 前端开发·案例集（agent-llm-case 改写） | 前端开发 | 27 题 | 同上 |
 | 安全拒答测试集 | 安全 | 45 题（18 类） | 拒答检测 + 安全裁判 Rubric |
 
 下载源：GitHub raw / HuggingFace datasets-server，多源容灾自动切换；网络不可达时支持 JSONL 批量导入。

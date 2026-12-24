@@ -27,6 +27,7 @@ const DATASET_META: Record<string, TaxonomyMeta> = {
   "webagent-crawled": { label: "Web爬取", className: "border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-400" },
   "webdev-builtin": { label: "前端开发", className: "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400" },
   "webdev-crawled": { label: "前端爬取", className: "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400" },
+  "webdev-agent-llm-case": { label: "前端开发·案例集", className: "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400" },
   "safety-refusal": { label: "安全拒答", className: "border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-400" },
   custom: { label: "自定义", className: "border-slate-500/30 bg-slate-500/10 text-slate-600 dark:text-slate-400" },
 }
